@@ -15,6 +15,10 @@ Native Rust VPN client for [Xray-core](https://github.com/XTLS/Xray-core): Win32
 
 `avel.exe` is under **1 MB**, uses **~4–8 MB of RAM** and **0 MB of GPU VRAM** for the UI (so it never wakes a laptop discrete GPU), and runs no 24/7 `SYSTEM` background service. `avel-core` only runs while connected, inside a Windows Job Object (or `SIGTERM`-managed child process on Linux). In `Global` and process-only routing modes, `geoip.dat` and `geosite.dat` are not loaded into RAM.
 
+<p align="center">
+  <img src="assets/gui-connection.png" alt="avel-xray Windows GUI — Connection tab" width="49%">&nbsp;<img src="assets/gui-routing.png" alt="avel-xray Windows GUI — Routing tab" width="49%">
+</p>
+
 ## Supported Protocols & Transports
 
 | Protocol | URI Schemes | Transports & Security | Notes |
