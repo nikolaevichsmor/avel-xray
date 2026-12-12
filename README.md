@@ -54,6 +54,13 @@ Native Rust VPN client for [Xray-core](https://github.com/XTLS/Xray-core): Win32
    - **Recommended when using elevated Autostart:** extract to a non-user-writable directory such as `C:\Program Files\avel-xray` so standard processes cannot modify elevated binaries. When the install folder is read-only, `avel.exe` automatically stores `state.json`, `routing_custom.txt`, and `runtime_config.json` in `%LOCALAPPDATA%\avel-xray`.
 3. Paste a subscription URL or proxy link (`vless://`, `vmess://`, `trojan://`, `ss://`, `hy2://`, `wireguard://`, `socks5://`, `http://`), click **Update** or **Add** (or press `Ctrl+V` in the server list), select a server, and click **Connect**.
 
+Or install via [Scoop](https://scoop.sh/):
+
+```powershell
+scoop bucket add avel-xray https://github.com/nikolaevichsmor/avel-xray
+scoop install avel-xray/avel-xray
+```
+
 ### Linux x64 (TUI & CLI)
 
 1. Download `avel-xray-<version>-linux-x64.tar.gz` from [Releases](https://github.com/nikolaevichsmor/avel-xray/releases) and extract it:

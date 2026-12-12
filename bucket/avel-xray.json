@@ -1,0 +1,46 @@
+{
+    "version": "1.0.0",
+    "description": "Native Rust Win32 VPN client for Xray-core (VLESS Reality/XHTTP, Hysteria2, WireGuard, TUN & split routing)",
+    "homepage": "https://github.com/nikolaevichsmor/avel-xray",
+    "license": "GPL-3.0-only",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/nikolaevichsmor/avel-xray/releases/download/v1.0.0/avel-xray-v1.0.0-windows-x64.zip",
+            "hash": "7dc55459052a087b4d9c050cc0b23463abe8e2e54be8faae04fb809cc7c8053a"
+        }
+    },
+    "extract_dir": "avel-xray",
+    "bin": "avel.exe",
+    "shortcuts": [
+        [
+            "avel.exe",
+            "avel-xray"
+        ]
+    ],
+    "post_install": [
+        "foreach ($f in @('state.json', 'routing_custom.txt')) {",
+        "    if ((Test-Path \"$persist_dir\\$f\") -and -not (Test-Path \"$dir\\$f\")) {",
+        "        Copy-Item \"$persist_dir\\$f\" \"$dir\\$f\" -Force",
+        "    }",
+        "}"
+    ],
+    "pre_uninstall": [
+        "ensure $persist_dir | Out-Null",
+        "foreach ($f in @('state.json', 'routing_custom.txt')) {",
+        "    if (Test-Path \"$dir\\$f\") {",
+        "        Copy-Item \"$dir\\$f\" \"$persist_dir\\$f\" -Force",
+        "    }",
+        "}"
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/nikolaevichsmor/avel-xray/releases/download/v$version/avel-xray-v$version-windows-x64.zip",
+                "hash": {
+                    "url": "$baseurl/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}
