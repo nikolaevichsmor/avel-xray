@@ -12,7 +12,7 @@ on:
         default: 'dev'
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   XRAY_VERSION: v26.11.9
@@ -24,9 +24,28 @@ env:
 jobs:
   build-windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml version matches tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tagVer = $env:GITHUB_REF_NAME.TrimStart('v')
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read version from Cargo.toml"
+          }
+          $pkgVer = $Matches[1]
+          if ($pkgVer -ne $tagVer) {
+            throw "Version mismatch: git tag is $env:GITHUB_REF_NAME ($tagVer), Cargo.toml is $pkgVer"
+          }
 
       - name: Download and verify Xray-core and Wintun
         shell: pwsh
@@ -84,6 +103,7 @@ jobs:
           Copy-Item core/geosite.dat "$stage/core/geosite.dat" -Force
           Copy-Item LICENSE "$stage/LICENSE" -Force
           Copy-Item THIRD_PARTY_LICENSES.txt "$stage/THIRD_PARTY_LICENSES.txt" -Force
+          Copy-Item avel-release.pub "$stage/avel-release.pub" -Force
 
           $zipName = "avel-xray-$ver-windows-x64.zip"
           $zipPath = "dist/$zipName"
@@ -95,12 +115,19 @@ jobs:
             "$((Get-FileHash "$stage/core/avel-core.exe" -Algorithm SHA256).Hash.ToLower())  avel-xray/core/avel-core.exe"
             "$((Get-FileHash "$stage/core/wintun.dll" -Algorithm SHA256).Hash.ToLower())  avel-xray/core/wintun.dll"
           )
-          $lines -join "`n" | Set-Content -Path dist/SHA256SUMS.txt -NoNewline -Encoding UTF8
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/SHA256SUMS.txt'), ($lines -join "`n") + "`n", $utf8NoBom)
 
           "ver=$ver" >> $env:GITHUB_OUTPUT
           "zip=$zipPath" >> $env:GITHUB_OUTPUT
         env:
           INPUT_TAG: ${{ inputs.tag }}
+
+      - name: Attest Windows build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.pkg.outputs.zip }}
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -112,9 +139,25 @@ jobs:
 
   build-linux:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml version matches tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_ver="${GITHUB_REF_NAME#v}"
+          pkg_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "${pkg_ver}" != "${tag_ver}" ]; then
+            echo "Version mismatch: git tag is ${GITHUB_REF_NAME} (${tag_ver}), Cargo.toml is ${pkg_ver}" >&2
+            exit 1
+          fi
 
       - name: Download and verify Xray-core (Linux x64)
         shell: bash
@@ -162,6 +205,7 @@ jobs:
           cp core/geosite.dat "${stage}/core/geosite.dat"
           cp LICENSE "${stage}/LICENSE"
           cp THIRD_PARTY_LICENSES.txt "${stage}/THIRD_PARTY_LICENSES.txt"
+          cp avel-release.pub "${stage}/avel-release.pub"
 
           tarName="avel-xray-${ver}-linux-x64.tar.gz"
           tar -C dist -czf "dist/${tarName}" avel-xray
@@ -173,6 +217,12 @@ jobs:
 
           echo "ver=${ver}" >> "$GITHUB_OUTPUT"
           echo "archive=dist/${tarName}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest Linux build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.pkg.outputs.archive }}
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -186,12 +236,79 @@ jobs:
     needs: [build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Sign SHA256SUMS with Ed25519 and self-verify
+        env:
+          AVEL_RELEASE_SIGNING_KEY: ${{ secrets.AVEL_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AVEL_RELEASE_SIGNING_KEY:-}" ]; then
+            echo "ERROR: GitHub Actions secret AVEL_RELEASE_SIGNING_KEY is not configured." >&2
+            exit 1
+          fi
+          tmp_key="$(mktemp)"
+          trap 'rm -f "${tmp_key}"' EXIT
+          chmod 600 "${tmp_key}"
+          printf '%s\n' "${AVEL_RELEASE_SIGNING_KEY}" > "${tmp_key}"
+
+          openssl pkeyutl -sign -inkey "${tmp_key}" -rawin \
+            -in release-assets/SHA256SUMS.txt \
+            -out release-assets/SHA256SUMS.txt.sig
+          openssl pkeyutl -verify -pubin -inkey avel-release.pub -rawin \
+            -in release-assets/SHA256SUMS.txt \
+            -sigfile release-assets/SHA256SUMS.txt.sig
+
+          openssl pkeyutl -sign -inkey "${tmp_key}" -rawin \
+            -in release-assets/SHA256SUMS-linux.txt \
+            -out release-assets/SHA256SUMS-linux.txt.sig
+          openssl pkeyutl -verify -pubin -inkey avel-release.pub -rawin \
+            -in release-assets/SHA256SUMS-linux.txt \
+            -sigfile release-assets/SHA256SUMS-linux.txt.sig
+
+      - name: Generate release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          awk -v v="## [${ver}]" '
+            index($0, v) == 1 { in_sec = 1; next }
+            in_sec && /^## \[/ { exit }
+            in_sec { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [ ! -s release-notes.md ]; then
+            echo "Portable Windows x64 GUI and Linux x64 TUI/CLI release ${tag}." > release-notes.md
+          fi
+
+          cat >> release-notes.md <<EOF
+
+          ---
+
+          ### Bundled components
+          - **Xray-core:** \`${XRAY_VERSION}\` (Windows & Linux)
+          - **Wintun:** \`${WINTUN_VERSION}\` (Windows)
+
+          ### Verification
+          \`\`\`bash
+          # 1. Verify Ed25519 signature of SHA256SUMS
+          openssl pkeyutl -verify -pubin -inkey avel-release.pub -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+
+          # 2. Verify GitHub Actions build provenance
+          gh attestation verify avel-xray-${tag}-windows-x64.zip --repo ${GITHUB_REPOSITORY}
+          gh attestation verify avel-xray-${tag}-linux-x64.tar.gz --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF
 
       - name: Publish GitHub Release
         env:
@@ -203,7 +320,10 @@ jobs:
             --repo "${{ github.repository }}" \
             "release-assets/avel-xray-${tag}-windows-x64.zip" \
             "release-assets/SHA256SUMS.txt" \
+            "release-assets/SHA256SUMS.txt.sig" \
             "release-assets/avel-xray-${tag}-linux-x64.tar.gz" \
             "release-assets/SHA256SUMS-linux.txt" \
+            "release-assets/SHA256SUMS-linux.txt.sig" \
+            "avel-release.pub" \
             --title "avel-xray ${tag}" \
-            --notes "Portable Windows x64 GUI (Xray-core ${XRAY_VERSION} + Wintun ${WINTUN_VERSION}) and Linux x64 TUI/CLI (Xray-core ${XRAY_VERSION}) builds."
+            --notes-file release-notes.md
