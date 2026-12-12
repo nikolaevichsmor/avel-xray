@@ -10,8 +10,12 @@ const MAX_GEO_BYTES: u64 = 32 * 1024 * 1024;
 const MIN_GEO_BYTES: usize = 64 * 1024;
 const GEOIP_URL: &str =
     "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geoip/geoip-lite.dat";
+const GEOIP_SHA256_URL: &str =
+    "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geoip/geoip-lite.dat.sha256sum";
 const GEOSITE_URL: &str =
     "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geosite/geosite.dat";
+const GEOSITE_SHA256_URL: &str =
+    "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geosite/geosite.dat.sha256sum";
 
 pub struct SubscriptionResponse {
     pub body: String,
@@ -184,9 +188,11 @@ fn fetch_subscription_inner(
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err("URL must start with https:// or http://".to_string());
     }
+    let is_https = trimmed.starts_with("https://");
     let agent = build_agent(user_agent, Duration::from_secs(15), proxy_port)?;
     let mut req = agent.get(trimmed);
-    if send_hwid {
+    // Never send device HWID headers over unencrypted HTTP.
+    if send_hwid && is_https {
         for (k, v) in linux_hwid_headers() {
             req = req.header(k, &v);
         }
@@ -300,12 +306,43 @@ pub fn probe_http_proxy_real_delay(
     }
 }
 
+fn parse_first_sha256(text: &str) -> Option<String> {
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let token = line.trim().split_whitespace().next()?;
+        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn fetch_https_text(url: &str, user_agent: &str, max_bytes: u64) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err("Checksum URL must use HTTPS".to_string());
+    }
+    let agent = build_agent(user_agent, Duration::from_secs(15), None)?;
+    let mut resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("Network error: {}", e))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("Server returned HTTP {}", status));
+    }
+    resp.body_mut()
+        .with_config()
+        .limit(max_bytes)
+        .read_to_string()
+        .map_err(|e| format!("Read error: {}", e))
+}
+
 fn download_https_asset(
     url: &str,
     dest: &Path,
     user_agent: &str,
     min_bytes: usize,
     max_bytes: u64,
+    expected_sha256: Option<&str>,
 ) -> Result<usize, String> {
     if !url.starts_with("https://") {
         return Err("Asset URL must use HTTPS".to_string());
@@ -328,6 +365,17 @@ fn download_https_asset(
     if bytes.len() < min_bytes {
         return Err(format!("Downloaded file too small ({} bytes)", bytes.len()));
     }
+    if let Some(expected) = expected_sha256 {
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        let actual = h.finalize_hex();
+        if actual != expected.to_ascii_lowercase() {
+            return Err(format!(
+                "SHA256 mismatch: expected {}, got {}",
+                expected, actual
+            ));
+        }
+    }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -346,17 +394,34 @@ fn download_https_asset(
 }
 
 pub fn update_geo_databases(core_dir: &Path, user_agent: &str) -> Result<(usize, usize), String> {
+    let geoip_sum_txt = fetch_https_text(GEOIP_SHA256_URL, user_agent, 4096)
+        .map_err(|e| format!("geoip.dat.sha256sum: {}", e))?;
+    let geoip_expected = parse_first_sha256(&geoip_sum_txt)
+        .ok_or_else(|| "Invalid geoip-lite.dat.sha256sum format".to_string())?;
+
+    let geosite_sum_txt = fetch_https_text(GEOSITE_SHA256_URL, user_agent, 4096)
+        .map_err(|e| format!("geosite.dat.sha256sum: {}", e))?;
+    let geosite_expected = parse_first_sha256(&geosite_sum_txt)
+        .ok_or_else(|| "Invalid geosite.dat.sha256sum format".to_string())?;
+
     let geoip_path = core_dir.join("geoip.dat");
     let geosite_path = core_dir.join("geosite.dat");
-    let geoip_len =
-        download_https_asset(GEOIP_URL, &geoip_path, user_agent, MIN_GEO_BYTES, MAX_GEO_BYTES)
-            .map_err(|e| format!("geoip.dat: {}", e))?;
+    let geoip_len = download_https_asset(
+        GEOIP_URL,
+        &geoip_path,
+        user_agent,
+        MIN_GEO_BYTES,
+        MAX_GEO_BYTES,
+        Some(&geoip_expected),
+    )
+    .map_err(|e| format!("geoip.dat: {}", e))?;
     let geosite_len = download_https_asset(
         GEOSITE_URL,
         &geosite_path,
         user_agent,
         MIN_GEO_BYTES,
         MAX_GEO_BYTES,
+        Some(&geosite_expected),
     )
     .map_err(|e| format!("geosite.dat: {}", e))?;
     Ok((geoip_len, geosite_len))

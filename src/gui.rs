@@ -1,32 +1,35 @@
 use crate::http_win::{
     check_latest_release, download_and_verify_release, fetch_subscription_opts, is_newer_version,
-    update_geo_databases, ReleaseInfo, SubscriptionResponse,
+    update_geo_databases, ReleaseInfo, SubscriptionResponse, VerifiedUpdate,
 };
 use crate::icon::{create_soft_round_icon, create_watermark_brush};
 use crate::model::{
-    app_base_dir, core_dir, custom_routing_path, default_user_agent, ensure_default_custom_routing,
-    short_sub_host, AppState, DomainStrategy, MemoryProfile, ProxyMode, RoutingPreset, RoutingRule,
-    RuleDefaultAction, RuleMatchKind, SubscriptionProfile, VlessNode, XrayLogLevel,
+    app_base_dir, cleanup_stale_runtime_config, core_binary_path, core_dir, custom_routing_path,
+    default_user_agent, ensure_default_custom_routing, short_sub_host, AppState, DomainStrategy,
+    MemoryProfile, NodeIdentityKey, ProxyMode, RoutingPreset, RoutingRule, RuleDefaultAction,
+    RuleMatchKind, SubscriptionProfile, VlessNode, XrayLogLevel,
 };
 use crate::ping::{extract_ping_targets, ping_all_async, real_ping_all_async};
 use crate::sys_proxy::{
-    browse_for_exe, disable_system_proxy, enable_system_proxy, enforce_tun_route_and_metric,
-    find_adapter_luid, flush_dns_cache, get_clipboard_text, is_autostart_enabled, is_elevated,
-    list_running_user_processes, notify_network_change, open_file_in_notepad,
-    open_folder_in_explorer, query_luid_octets, relaunch_as_admin, reset_external_tcp_connections,
-    set_autostart, set_clipboard_text, spawn_self_update_helper, spawn_tun_post_pnp_guard, to_wide,
+    autostart_status, browse_for_exe, disable_system_proxy, enable_system_proxy,
+    enforce_tun_route_and_metric, find_adapter_luid, flush_dns_cache, get_clipboard_text,
+    is_autostart_enabled, is_elevated, list_running_user_processes, notify_network_change,
+    open_file_in_notepad, open_folder_in_explorer, query_luid_octets, relaunch_as_admin,
+    reset_external_tcp_connections, set_autostart, set_clipboard_text, spawn_self_update_helper,
+    spawn_tun_post_pnp_guard, to_wide, AutostartStatus,
 };
 use crate::vless::{is_proxy_link_text, parse_subscription_body};
-use crate::xray_config::{build_xray_config, validate_remote_dns, OutboundOpts};
+use crate::wfp_killswitch::WfpKillSwitch;
+use crate::xray_config::{build_xray_config, config_uses_geo, validate_remote_dns, OutboundOpts};
 use crate::xray_proc::{XrayRunner, XrayStartOpts};
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
     WPARAM,
@@ -103,6 +106,7 @@ const TIMER_STATS: usize = 102;
 const TIMER_SUB_AUTO: usize = 103;
 const TIMER_SUB_INIT: usize = 104;
 const TIMER_UPDATE_CHECK: usize = 105;
+const TIMER_CRASH_RECONNECT: usize = 106;
 
 // Control IDs
 const ID_TAB_MAIN: usize = 1000;
@@ -214,8 +218,59 @@ enum UiEvent {
         silent: bool,
         res: Result<ReleaseInfo, String>,
     },
-    UpdateDownloaded(Result<PathBuf, String>),
+    UpdateDownloaded(Result<VerifiedUpdate, String>),
     XrayExited(u32),
+}
+
+enum PendingModal {
+    Alert {
+        text: String,
+        title: String,
+        flags: u32,
+    },
+    ConfirmUpdate(ReleaseInfo),
+    ConfirmDeleteSub {
+        sub_id: String,
+        prompt: String,
+    },
+    RenameNode {
+        orig_key: NodeIdentityKey,
+        old_name: String,
+    },
+    EditNode {
+        orig_key: NodeIdentityKey,
+        orig: VlessNode,
+    },
+    BrowseExe,
+    RunningProcessMenu {
+        anchor: RECT,
+        procs: Vec<String>,
+    },
+    NodeContextMenu {
+        has_sel: bool,
+    },
+    TrayMenu {
+        connected: bool,
+        is_tun: bool,
+        ks_locked: bool,
+    },
+}
+
+// Immutable paint/layout handles read by WM_ERASEBKGND/WM_CTLCOLOR* without borrowing AppContext.
+struct PaintHandles {
+    dpi: i32,
+    hbr_bg: HBRUSH,
+    bg_w: i32,
+    bg_h: i32,
+    h_edit_log: HWND,
+    h_lbl_version: HWND,
+}
+
+struct AppWindow {
+    paint: PaintHandles,
+    ctx: RefCell<AppContext>,
+    pending_ui_drain: Cell<bool>,
+    pending_destroy: Cell<bool>,
 }
 
 struct AppContext {
@@ -225,16 +280,22 @@ struct AppContext {
     dpi: i32,
     state: AppState,
     runner: XrayRunner,
+    wfp_kill_switch: WfpKillSwitch,
+    kill_switch_locked: bool,
+    crash_retry_count: u8,
+    connected_since: Option<Instant>,
     connected: bool,
-    connected_node_key: Option<(String, String, String, u16, String, String, String, String)>,
+    connected_node_key: Option<NodeIdentityKey>,
     was_connected_before_sleep: bool,
     is_admin: bool,
     exiting: bool,
+    should_destroy: bool,
     active_tab: usize,
     tun_luid: Option<u64>,
     stats_base: Option<(u64, u64)>,
     stats_prev: Option<(u64, u64)>,
     last_traffic: Option<String>,
+    last_tray_tip: String,
     sub_fetching: bool,
     active_sub_id: Option<String>,
     sub_combo_ids: Vec<String>,
@@ -245,6 +306,7 @@ struct AppContext {
     real_ping_gen: u32,
     update_checking: bool,
     pending_update: Option<ReleaseInfo>,
+    pending_modals: VecDeque<PendingModal>,
 
     // Top tab strip & per-tab visibility groups
     h_tab: HWND,
@@ -359,6 +421,7 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
         };
         InitCommonControlsEx(&icc);
 
+        cleanup_stale_runtime_config();
         ensure_default_custom_routing();
 
         let h_inst = GetModuleHandleW(null());
@@ -456,23 +519,29 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
             state.mode = ProxyMode::SystemProxy;
         }
 
-        let mut ctx = Box::new(AppContext {
+        let mut ctx = AppContext {
             hwnd,
             h_mutex,
             wm_taskbar_created,
             dpi,
             state,
             runner: XrayRunner::new(),
+            wfp_kill_switch: WfpKillSwitch::new(),
+            kill_switch_locked: false,
+            crash_retry_count: 0,
+            connected_since: None,
             connected: false,
             connected_node_key: None,
             was_connected_before_sleep: false,
             is_admin,
             exiting: false,
+            should_destroy: false,
             active_tab: 0,
             tun_luid: None,
             stats_base: None,
             stats_prev: None,
             last_traffic: None,
+            last_tray_tip: String::new(),
             sub_fetching: false,
             active_sub_id: None,
             sub_combo_ids: Vec::new(),
@@ -483,6 +552,7 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
             real_ping_gen: 0,
             update_checking: false,
             pending_update: None,
+            pending_modals: VecDeque::new(),
             h_tab: null_mut(),
             tab0_ctrls: Vec::new(),
             tab1_ctrls: Vec::new(),
@@ -545,11 +615,18 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
             ev_tx,
             ev_rx,
             log_lines: VecDeque::with_capacity(260),
-        });
+        };
 
         ctx.build_controls(h_inst);
         ctx.add_tray_icon();
         ctx.sync_ui_from_state();
+
+        if let AutostartStatus::EnabledOtherPath(other) = autostart_status() {
+            ctx.append_log(&format!(
+                "Warning: Autostart currently points to another path ({}). Enable Autostart here to update it.",
+                other
+            ));
+        }
 
         let effective_autoconnect = autoconnect || ctx.state.auto_connect_on_launch;
         let effective_minimized = start_minimized || ctx.state.start_minimized;
@@ -560,8 +637,22 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
             }
         }
 
-        let ctx_ptr = Box::into_raw(ctx);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+        let paint = PaintHandles {
+            dpi: ctx.dpi,
+            hbr_bg: ctx.hbr_bg,
+            bg_w: ctx.bg_w,
+            bg_h: ctx.bg_h,
+            h_edit_log: ctx.h_edit_log,
+            h_lbl_version: ctx.h_lbl_version,
+        };
+        let app_win = Box::new(AppWindow {
+            paint,
+            ctx: RefCell::new(ctx),
+            pending_ui_drain: Cell::new(false),
+            pending_destroy: Cell::new(false),
+        });
+        let win_ptr = Box::into_raw(app_win);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, win_ptr as isize);
         // Periodic lightweight subscription auto-update timer (checks every 5 min; 0% idle load)
         SetTimer(hwnd, TIMER_SUB_AUTO, 300_000, None);
         SetTimer(hwnd, TIMER_SUB_INIT, 8_000, None);
@@ -573,6 +664,9 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
             ShowWindow(hwnd, SW_SHOW);
         }
 
+        // Flush any alerts queued during startup connect before entering the message loop
+        run_pending_modals(hwnd, &*win_ptr);
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -580,8 +674,8 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
         }
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let ctx_box = Box::from_raw(ctx_ptr);
-        ctx_box.cleanup_resources();
+        let win_box = Box::from_raw(win_ptr);
+        win_box.ctx.borrow().cleanup_resources();
     }
 }
 
@@ -1000,44 +1094,26 @@ impl AppContext {
         SendMessageW(self.h_combo_rule_type, CB_SETCURSEL, 0, 0);
     }
 
-    unsafe fn show_running_process_menu(&self) {
+    fn queue_alert(&mut self, text: &str, title: &str, flags: u32) {
+        self.pending_modals.push_back(PendingModal::Alert {
+            text: text.to_string(),
+            title: title.to_string(),
+            flags,
+        });
+    }
+
+    unsafe fn queue_running_process_menu(&mut self) {
         let procs = list_running_user_processes();
-        let menu: HMENU = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        if procs.is_empty() {
-            let w = to_wide("(No user apps found)");
-            AppendMenuW(menu, MF_STRING, 0, w.as_ptr());
-        } else {
-            for (i, name) in procs.iter().take(40).enumerate() {
-                let w = to_wide(name);
-                AppendMenuW(menu, MF_STRING, i + 1, w.as_ptr());
-            }
-        }
         let mut rc: RECT = std::mem::zeroed();
         GetWindowRect(self.h_btn_rule_procs, &mut rc);
-        SetForegroundWindow(self.hwnd);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-            rc.left,
-            rc.bottom,
-            0,
-            self.hwnd,
-            null(),
-        ) as usize;
-        DestroyMenu(menu);
-        if chosen >= 1 && chosen <= procs.len() {
-            self.append_rule_match_token(&procs[chosen - 1]);
-        }
+        self.pending_modals
+            .push_back(PendingModal::RunningProcessMenu { anchor: rc, procs });
     }
 
     unsafe fn on_add_rule(&mut self) {
         let val = get_text(self.h_edit_rule_val).trim().to_string();
         if val.is_empty() {
-            msg_box(
-                self.hwnd,
+            self.queue_alert(
                 "Enter at least one process (.exe), domain, or IP in Match.",
                 "Add Rule",
                 MB_OK | MB_ICONINFORMATION,
@@ -1241,8 +1317,7 @@ impl AppContext {
         let mtu: u16 = match get_text(self.h_edit_mtu).trim().parse::<u16>() {
             Ok(v) if (1280..=9000).contains(&v) => v,
             _ => {
-                msg_box(
-                    self.hwnd,
+                self.queue_alert(
                     "TUN MTU must be a number between 1280 and 9000.",
                     "Settings",
                     MB_OK | MB_ICONERROR,
@@ -1253,8 +1328,7 @@ impl AppContext {
         let socks_port: u16 = match get_text(self.h_edit_socks).trim().parse::<u16>() {
             Ok(v) if v >= 1 => v,
             _ => {
-                msg_box(
-                    self.hwnd,
+                self.queue_alert(
                     "SOCKS Port must be a number between 1 and 65535.",
                     "Settings",
                     MB_OK | MB_ICONERROR,
@@ -1265,8 +1339,7 @@ impl AppContext {
         let http_port: u16 = match get_text(self.h_edit_http).trim().parse::<u16>() {
             Ok(v) if v >= 1 => v,
             _ => {
-                msg_box(
-                    self.hwnd,
+                self.queue_alert(
                     "HTTP Port must be a number between 1 and 65535.",
                     "Settings",
                     MB_OK | MB_ICONERROR,
@@ -1275,8 +1348,7 @@ impl AppContext {
             }
         };
         if socks_port == http_port {
-            msg_box(
-                self.hwnd,
+            self.queue_alert(
                 "SOCKS Port and HTTP Port cannot be the same.",
                 "Settings",
                 MB_OK | MB_ICONERROR,
@@ -1286,7 +1358,7 @@ impl AppContext {
         let remote_dns = match validate_remote_dns(&get_text(self.h_combo_dns)) {
             Ok(v) => v,
             Err(e) => {
-                msg_box(self.hwnd, &e, "Settings", MB_OK | MB_ICONERROR);
+                self.queue_alert(&e, "Settings", MB_OK | MB_ICONERROR);
                 return;
             }
         };
@@ -1433,26 +1505,15 @@ impl AppContext {
         });
     }
 
-    unsafe fn prompt_update_dialog(&mut self, rel: ReleaseInfo) {
-        let prompt = format!(
-            "New version {} is available (current: v{}).\n\nDownload, verify SHA256, and restart now?",
-            rel.tag, APP_VERSION
-        );
-        if msg_box(
-            self.hwnd,
-            &prompt,
-            "Update Available",
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
-        {
-            self.start_update_download(rel);
-        }
+    fn queue_update_prompt(&mut self, rel: ReleaseInfo) {
+        self.pending_modals
+            .push_back(PendingModal::ConfirmUpdate(rel));
     }
 
     unsafe fn prompt_pending_update_if_any(&mut self) {
         if let Some(rel) = self.pending_update.take() {
             self.update_status_and_tray();
-            self.prompt_update_dialog(rel);
+            self.queue_update_prompt(rel);
         }
     }
 
@@ -1464,7 +1525,7 @@ impl AppContext {
             &format!("Downloading {}...", rel.tag),
         );
         self.append_log(&format!(
-            "Downloading {} and verifying SHA256...",
+            "Downloading {} and verifying Ed25519 signature + SHA256...",
             rel.zip_name
         ));
 
@@ -1473,7 +1534,7 @@ impl AppContext {
         let tx = self.ev_tx.clone();
         let hwnd_raw = self.hwnd as usize;
         std::thread::spawn(move || {
-            let res = download_and_verify_release(&rel, &dest_zip, &ua).map(|()| dest_zip);
+            let res = download_and_verify_release(&rel, &dest_zip, &ua);
             let _ = tx.send(UiEvent::UpdateDownloaded(res));
             PostMessageW(hwnd_raw as HWND, WM_UI_EVENT, 0, 0);
         });
@@ -1617,6 +1678,7 @@ impl AppContext {
     }
 
     unsafe fn update_status_and_tray(&mut self) {
+        let visible = IsWindowVisible(self.hwnd) != 0;
         let bar_str = if self.connected {
             if self.state.mode == ProxyMode::Tun {
                 if let Some(ref tr) = self.last_traffic {
@@ -1627,35 +1689,70 @@ impl AppContext {
             } else {
                 format!(" SOCKS {} / HTTP {}", self.state.socks_port, self.state.http_port)
             }
+        } else if self.kill_switch_locked {
+            " Kill-Switch LOCKED (non-LAN blocked)".to_string()
         } else {
             String::new()
         };
         let mut tray_str = if self.connected {
-            format!("avel-xray - Connected{}", if bar_str.is_empty() { String::new() } else { format!(" -{}", bar_str) })
+            if visible {
+                format!(
+                    "avel-xray - Connected{}",
+                    if bar_str.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" -{}", bar_str)
+                    }
+                )
+            } else if self.state.mode == ProxyMode::Tun {
+                if self.state.kill_switch {
+                    "avel-xray - Connected (TUN + Kill-Switch)".to_string()
+                } else {
+                    "avel-xray - Connected (TUN)".to_string()
+                }
+            } else {
+                format!(
+                    "avel-xray - Connected (SOCKS {} / HTTP {})",
+                    self.state.socks_port, self.state.http_port
+                )
+            }
+        } else if self.kill_switch_locked {
+            "avel-xray - Kill-Switch LOCKED (non-LAN blocked)".to_string()
         } else {
             "avel-xray - Disconnected".to_string()
         };
         if let Some(ref rel) = self.pending_update {
             tray_str.push_str(&format!(" (Update {})", rel.tag));
         }
-        set_text(
-            self.h_lbl_count,
-            if self.connected {
+
+        if visible {
+            let count_lbl = if self.connected {
                 "Status: Connected"
+            } else if self.kill_switch_locked {
+                "Status: Kill-Switch LOCKED"
             } else {
                 "Status: Disconnected"
-            },
-        );
-        set_text(self.h_lbl_status, &bar_str);
-        set_text(
-            self.h_btn_toggle,
-            if self.connected { "Disconnect" } else { "Connect" },
-        );
+            };
+            let btn_lbl = if self.connected {
+                "Disconnect"
+            } else if self.kill_switch_locked {
+                "Unlock / Reset"
+            } else {
+                "Connect"
+            };
+            set_text(self.h_lbl_count, count_lbl);
+            set_text(self.h_lbl_status, &bar_str);
+            set_text(self.h_btn_toggle, btn_lbl);
+        }
         self.modify_tray_tip(&tray_str);
     }
 
     unsafe fn on_stats_tick(&mut self) {
         if !self.connected || self.state.mode != ProxyMode::Tun {
+            return;
+        }
+        // Skip hidden control & tray IPC churn while minimized to tray (0 idle wakeups).
+        if IsWindowVisible(self.hwnd) == 0 {
             return;
         }
         if self.tun_luid.is_none() {
@@ -1696,11 +1793,12 @@ impl AppContext {
         write_tip(&mut nid.szTip, "avel-xray - Disconnected");
         if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
             self.tray_added = true;
+            self.last_tray_tip = "avel-xray - Disconnected".to_string();
         }
     }
 
-    unsafe fn modify_tray_tip(&self, tip: &str) {
-        if !self.tray_added {
+    unsafe fn modify_tray_tip(&mut self, tip: &str) {
+        if !self.tray_added || self.last_tray_tip == tip {
             return;
         }
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -1710,6 +1808,7 @@ impl AppContext {
         nid.uFlags = NIF_TIP;
         write_tip(&mut nid.szTip, tip);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
+        self.last_tray_tip = tip.to_string();
     }
 
     unsafe fn remove_tray_icon(&mut self) {
@@ -1826,8 +1925,7 @@ impl AppContext {
             Ok(n) if !n.is_empty() => n,
             Ok(_) => {
                 if show_errors {
-                    msg_box(
-                        self.hwnd,
+                    self.queue_alert(
                         "No supported proxy links found (vless://, vmess://, trojan://, ss://, hy2://, wireguard://, socks5://, http://).",
                         "Import",
                         MB_OK | MB_ICONERROR,
@@ -1837,7 +1935,7 @@ impl AppContext {
             }
             Err(e) => {
                 if show_errors {
-                    msg_box(self.hwnd, &e, "Import Error", MB_OK | MB_ICONERROR);
+                    self.queue_alert(&e, "Import Error", MB_OK | MB_ICONERROR);
                 }
                 return false;
             }
@@ -1848,15 +1946,8 @@ impl AppContext {
         let mut skipped = 0usize;
         for mut node in parsed {
             node.source_sub_id = None;
-            let dup = self.state.nodes.iter().any(|ex| {
-                ex.protocol == node.protocol
-                    && ex.address == node.address
-                    && ex.port == node.port
-                    && ex.uuid == node.uuid
-                    && ex.sni == node.sni
-                    && ex.path == node.path
-                    && ex.service_name == node.service_name
-            });
+            let k = node.identity_key();
+            let dup = self.state.nodes.iter().any(|ex| ex.identity_key() == k);
             if dup {
                 skipped += 1;
             } else {
@@ -1892,8 +1983,7 @@ impl AppContext {
     unsafe fn on_fetch_subscription(&mut self) {
         let input = get_text(self.h_edit_sub).trim().to_string();
         if input.is_empty() {
-            msg_box(
-                self.hwnd,
+            self.queue_alert(
                 "Enter a subscription URL or proxy link first.",
                 "Subscription",
                 MB_OK | MB_ICONINFORMATION,
@@ -1924,8 +2014,7 @@ impl AppContext {
             return;
         }
 
-        msg_box(
-            self.hwnd,
+        self.queue_alert(
             "Enter an http(s):// subscription URL or a supported proxy link.",
             "Subscription",
             MB_OK | MB_ICONERROR,
@@ -1969,8 +2058,7 @@ impl AppContext {
             }
         }
 
-        msg_box(
-            self.hwnd,
+        self.queue_alert(
             "Paste a new subscription URL or proxy link into the Subscription field, or copy it to the clipboard and click Add (or press Ctrl+V in Servers).",
             "Add Subscription / Server",
             MB_OK | MB_ICONINFORMATION,
@@ -2016,8 +2104,7 @@ impl AppContext {
             .cloned();
 
         let Some(sub) = target else {
-            msg_box(
-                self.hwnd,
+            self.queue_alert(
                 "No saved subscription selected to delete.",
                 "Subscription",
                 MB_OK | MB_ICONINFORMATION,
@@ -2036,16 +2123,29 @@ impl AppContext {
             sub_combo_label(&sub),
             node_cnt
         );
-        if msg_box(
-            self.hwnd,
-            &prompt,
-            "Delete Subscription",
-            MB_YESNO | MB_ICONQUESTION,
-        ) != IDYES
-        {
-            return;
-        }
+        self.pending_modals
+            .push_back(PendingModal::ConfirmDeleteSub {
+                sub_id: sub.id,
+                prompt,
+            });
+    }
 
+    unsafe fn apply_delete_subscription(&mut self, sub_id: &str) {
+        let Some(sub) = self
+            .state
+            .subscriptions
+            .iter()
+            .find(|s| s.id == sub_id)
+            .cloned()
+        else {
+            return;
+        };
+        let node_cnt = self
+            .state
+            .nodes
+            .iter()
+            .filter(|n| n.source_sub_id.as_deref() == Some(sub.id.as_str()))
+            .count();
         self.cancel_real_ping();
         self.cancel_tcp_ping();
         self.state.subscriptions.retain(|s| s.id != sub.id);
@@ -2270,7 +2370,7 @@ impl AppContext {
         let args = if autoconnect_after { Some("--autoconnect") } else { None };
         if relaunch_as_admin(args) {
             self.exiting = true;
-            DestroyWindow(self.hwnd);
+            self.should_destroy = true;
         } else {
             // UAC cancelled; restore mutex, tray icon, and fallback mode
             let mutex_name = to_wide(MUTEX_NAME);
@@ -2319,8 +2419,7 @@ impl AppContext {
         }
 
         let Some(node) = self.state.nodes.get(self.state.selected_index).cloned() else {
-            msg_box(
-                self.hwnd,
+            self.queue_alert(
                 "Load a subscription and select a server first.",
                 "Connect",
                 MB_OK | MB_ICONINFORMATION,
@@ -2348,7 +2447,7 @@ impl AppContext {
             Ok(c) => c,
             Err(e) => {
                 self.append_log(&format!("Config generation error: {}", e));
-                msg_box(self.hwnd, &e, "Config Error", MB_OK | MB_ICONERROR);
+                self.queue_alert(&e, "Config Error", MB_OK | MB_ICONERROR);
                 return;
             }
         };
@@ -2372,6 +2471,7 @@ impl AppContext {
                 expect_startup_log: self.state.log_level.emits_startup_line(),
                 ready_port: self.state.socks_port,
                 is_tun: self.state.mode == ProxyMode::Tun,
+                uses_geo: config_uses_geo(&self.state),
             },
             raw_tx,
             || {},
@@ -2383,10 +2483,12 @@ impl AppContext {
             Ok(xray_pid) => {
                 let mut reset_cnt = 0usize;
                 if self.state.mode == ProxyMode::SystemProxy {
+                    self.wfp_kill_switch.disarm();
+                    self.kill_switch_locked = false;
                     if let Err(e) = enable_system_proxy(self.state.http_port) {
                         self.runner.stop();
                         self.append_log(&format!("System Proxy error: {}", e));
-                        msg_box(self.hwnd, &e, "System Proxy Error", MB_OK | MB_ICONERROR);
+                        self.queue_alert(&e, "System Proxy Error", MB_OK | MB_ICONERROR);
                         return;
                     }
                     flush_dns_cache();
@@ -2407,11 +2509,34 @@ impl AppContext {
                     });
 
                     self.tun_luid = find_adapter_luid("avel0");
+                    if self.state.kill_switch {
+                        let was_armed = self.wfp_kill_switch.is_engaged();
+                        match core_binary_path()
+                            .and_then(|p| self.wfp_kill_switch.engage(&p, self.tun_luid))
+                        {
+                            Ok(()) => {
+                                if !was_armed {
+                                    self.append_log("Fail-closed WFP Kill-Switch armed (owned by avel.exe).");
+                                }
+                            }
+                            Err(e) => {
+                                self.append_log(&format!(
+                                    "Warning: fail-closed WFP Kill-Switch could not be armed: {}",
+                                    e
+                                ));
+                            }
+                        }
+                    } else {
+                        self.wfp_kill_switch.disarm();
+                    }
+                    self.kill_switch_locked = false;
                     self.stats_prev = self.tun_luid.and_then(query_luid_octets);
                     self.stats_base = self.stats_prev;
                     SetTimer(self.hwnd, TIMER_STATS, 1000, None);
                 }
+                KillTimer(self.hwnd, TIMER_CRASH_RECONNECT);
                 self.connected = true;
+                self.connected_since = Some(Instant::now());
                 self.connected_node_key = Some(node.identity_key());
                 InvalidateRect(self.h_list_nodes, null(), 1);
                 self.clear_traffic_stats();
@@ -2442,34 +2567,83 @@ impl AppContext {
             Err(e) => {
                 disable_system_proxy();
                 self.connected = false;
+                self.connected_since = None;
                 self.append_log(&e);
-                msg_box(self.hwnd, &e, "Xray Start Error", MB_OK | MB_ICONERROR);
+                if self.kill_switch_locked {
+                    self.schedule_kill_switch_retry();
+                } else {
+                    self.queue_alert(&e, "Xray Start Error", MB_OK | MB_ICONERROR);
+                }
                 self.update_status_and_tray();
             }
         }
     }
 
+    unsafe fn schedule_kill_switch_retry(&mut self) {
+        if self.crash_retry_count < 3 {
+            self.crash_retry_count += 1;
+            let delay_ms: u32 = match self.crash_retry_count {
+                1 => 1000,
+                2 => 3000,
+                _ => 6000,
+            };
+            SetTimer(self.hwnd, TIMER_CRASH_RECONNECT, delay_ms, None);
+            self.append_log(&format!(
+                "Kill-Switch LOCKED (non-LAN blocked). Auto-reconnect {}/3 in {}s...",
+                self.crash_retry_count,
+                delay_ms / 1000
+            ));
+        } else {
+            self.append_log(
+                "ALERT: Reconnect failed after 3 attempts. Kill-Switch remains LOCKED (non-LAN blocked). Click 'Unlock / Reset' or uncheck Kill-Switch to restore internet.",
+            );
+        }
+    }
+
     unsafe fn disconnect(&mut self) {
+        self.disconnect_inner(false);
+    }
+
+    unsafe fn disconnect_inner(&mut self, keep_kill_switch_lock: bool) {
         KillTimer(self.hwnd, TIMER_STATS);
+        KillTimer(self.hwnd, TIMER_CRASH_RECONNECT);
         self.clear_traffic_stats();
         self.tun_luid = None;
         self.stats_base = None;
         self.stats_prev = None;
+        self.connected_since = None;
         self.runner.stop();
         disable_system_proxy();
         flush_dns_cache();
-        if self.connected {
+        let was_connected = self.connected;
+        let was_locked = self.kill_switch_locked;
+        if keep_kill_switch_lock && self.state.mode == ProxyMode::Tun && self.state.kill_switch {
+            if let Ok(core_exe) = core_binary_path() {
+                let _ = self.wfp_kill_switch.engage(&core_exe, None);
+                self.kill_switch_locked = true;
+            }
+        } else {
+            self.wfp_kill_switch.disarm();
+            self.kill_switch_locked = false;
+            self.crash_retry_count = 0;
+        }
+        if was_connected {
             self.connected = false;
             self.connected_node_key = None;
             InvalidateRect(self.h_list_nodes, null(), 1);
-            self.append_log("Disconnected. System Proxy disabled.");
+            if !keep_kill_switch_lock {
+                self.append_log("Disconnected. System Proxy disabled.");
+            }
+        } else if was_locked && !keep_kill_switch_lock {
+            self.append_log("Kill-Switch unlocked. Network access restored.");
         }
         self.update_status_and_tray();
     }
 
     unsafe fn reconnect_if_connected(&mut self) {
         if self.connected {
-            self.disconnect();
+            let keep_ks = self.state.mode == ProxyMode::Tun && self.state.kill_switch;
+            self.disconnect_inner(keep_ks);
             std::thread::sleep(std::time::Duration::from_millis(350));
             self.connect();
         }
@@ -2492,41 +2666,20 @@ impl AppContext {
                         Ok(SubFetchOutcome { mut nodes, resp }) => {
                             self.sub_retry_after.remove(&sub_id);
                             let had_sel = SendMessageW(self.h_list_nodes, LB_GETCURSEL, 0, 0) >= 0;
-                            let prev_key = self.state.nodes.get(self.state.selected_index).map(|n| {
-                                (
-                                    n.protocol.clone(),
-                                    n.uuid.clone(),
-                                    n.address.clone(),
-                                    n.port,
-                                )
-                            });
-                            let old_pings: HashMap<(String, String, String, u16), u32> = self
+                            let prev_key = self
+                                .state
+                                .nodes
+                                .get(self.state.selected_index)
+                                .map(|n| n.identity_key());
+                            let old_pings: HashMap<NodeIdentityKey, u32> = self
                                 .state
                                 .nodes
                                 .iter()
-                                .filter_map(|n| {
-                                    n.ping_ms.map(|ms| {
-                                        (
-                                            (
-                                                n.protocol.clone(),
-                                                n.uuid.clone(),
-                                                n.address.clone(),
-                                                n.port,
-                                            ),
-                                            ms,
-                                        )
-                                    })
-                                })
+                                .filter_map(|n| n.ping_ms.map(|ms| (n.identity_key(), ms)))
                                 .collect();
                             for n in &mut nodes {
                                 n.source_sub_id = Some(sub_id.clone());
-                                let k = (
-                                    n.protocol.clone(),
-                                    n.uuid.clone(),
-                                    n.address.clone(),
-                                    n.port,
-                                );
-                                if let Some(&ms) = old_pings.get(&k) {
+                                if let Some(&ms) = old_pings.get(&n.identity_key()) {
                                     n.ping_ms = Some(ms);
                                 }
                             }
@@ -2593,10 +2746,8 @@ impl AppContext {
                             }
 
                             let preserved_idx = prev_key
-                                .and_then(|(pr, u, a, p)| {
-                                    self.state.nodes.iter().position(|n| {
-                                        n.protocol == pr && n.uuid == u && n.address == a && n.port == p
-                                    })
+                                .and_then(|k| {
+                                    self.state.nodes.iter().position(|n| n.identity_key() == k)
                                 })
                                 .unwrap_or(0);
                             self.state.selected_index = preserved_idx;
@@ -2645,7 +2796,7 @@ impl AppContext {
                                 self.check_due_subscription_updates();
                             } else {
                                 self.append_log(&format!("Subscription error: {}", e));
-                                msg_box(self.hwnd, &e, "Subscription Error", MB_OK | MB_ICONERROR);
+                                self.queue_alert(&e, "Subscription Error", MB_OK | MB_ICONERROR);
                             }
                         }
                     }
@@ -2693,14 +2844,14 @@ impl AppContext {
                     match res {
                         Ok((ip_sz, site_sz)) => {
                             self.append_log(&format!(
-                                "Geo databases updated: geoip.dat ({}), geosite.dat ({}). Reconnect to apply.",
+                                "Geo databases verified (SHA256 OK) and updated: geoip.dat ({}), geosite.dat ({}). Reconnect to apply.",
                                 fmt_bytes(ip_sz as u64),
                                 fmt_bytes(site_sz as u64)
                             ));
                         }
                         Err(e) => {
                             self.append_log(&format!("Geo update failed: {}", e));
-                            msg_box(self.hwnd, &e, "Geo Update Error", MB_OK | MB_ICONERROR);
+                            self.queue_alert(&e, "Geo Update Error", MB_OK | MB_ICONERROR);
                         }
                     }
                 }
@@ -2726,7 +2877,7 @@ impl AppContext {
                                 if !silent || IsWindowVisible(self.hwnd) != 0 {
                                     self.pending_update = None;
                                     self.update_status_and_tray();
-                                    self.prompt_update_dialog(rel);
+                                    self.queue_update_prompt(rel);
                                 } else {
                                     self.pending_update = Some(rel);
                                     self.update_status_and_tray();
@@ -2742,8 +2893,7 @@ impl AppContext {
                                         "Already on latest version (v{}, GitHub latest: {}).",
                                         APP_VERSION, rel.tag
                                     ));
-                                    msg_box(
-                                        self.hwnd,
+                                    self.queue_alert(
                                         &format!(
                                             "You are already using the latest version (v{}).",
                                             APP_VERSION
@@ -2758,26 +2908,26 @@ impl AppContext {
                             if !silent {
                                 set_text(self.h_lbl_update_info, "Update check failed");
                                 self.append_log(&format!("Update check failed: {}", e));
-                                msg_box(self.hwnd, &e, "Update Check Error", MB_OK | MB_ICONERROR);
+                                self.queue_alert(&e, "Update Check Error", MB_OK | MB_ICONERROR);
                             }
                         }
                     }
                 }
                 UiEvent::UpdateDownloaded(res) => match res {
-                    Ok(zip_path) => {
+                    Ok(upd) => {
                         let was_connected = self.connected;
-                        self.append_log("Update verified (SHA256 OK). Installing and restarting...");
+                        self.append_log("Update verified (Ed25519 + SHA256 OK). Installing and restarting...");
                         set_text(self.h_lbl_update_info, "Installing & restarting...");
                         self.disconnect();
                         let _ = self.state.save();
-                        match spawn_self_update_helper(&zip_path, &app_base_dir(), was_connected) {
+                        match spawn_self_update_helper(&upd, &app_base_dir(), was_connected) {
                             Ok(()) => self.full_exit(),
                             Err(e) => {
                                 EnableWindow(self.h_btn_check_update, 1);
                                 set_text(self.h_btn_check_update, "Check Updates");
                                 set_text(self.h_lbl_update_info, "Install failed");
                                 self.append_log(&format!("Self-update helper failed: {}", e));
-                                msg_box(self.hwnd, &e, "Update Error", MB_OK | MB_ICONERROR);
+                                self.queue_alert(&e, "Update Error", MB_OK | MB_ICONERROR);
                             }
                         }
                     }
@@ -2786,7 +2936,7 @@ impl AppContext {
                         set_text(self.h_btn_check_update, "Check Updates");
                         set_text(self.h_lbl_update_info, "Download failed");
                         self.append_log(&format!("Update download failed: {}", e));
-                        msg_box(self.hwnd, &e, "Update Error", MB_OK | MB_ICONERROR);
+                        self.queue_alert(&e, "Update Error", MB_OK | MB_ICONERROR);
                     }
                 },
                 UiEvent::XrayExited(exited_pid) => {
@@ -2799,10 +2949,32 @@ impl AppContext {
                         self.runner.stop();
                         disable_system_proxy();
                         flush_dns_cache();
+                        if self
+                            .connected_since
+                            .map(|t| t.elapsed() >= Duration::from_secs(30))
+                            .unwrap_or(false)
+                        {
+                            self.crash_retry_count = 0;
+                        }
+                        self.connected_since = None;
                         self.connected = false;
                         self.connected_node_key = None;
                         InvalidateRect(self.h_list_nodes, null(), 1);
-                        self.append_log("WARNING: avel-core.exe exited unexpectedly. Disconnected.");
+
+                        if self.state.mode == ProxyMode::Tun && self.state.kill_switch {
+                            // Keep fail-closed WFP Kill-Switch LOCKED (0 ms leak gap): remove old TUN LUID permit
+                            // while permitting avel-core.exe so auto-reconnect can re-establish the tunnel.
+                            if let Ok(core_exe) = core_binary_path() {
+                                let _ = self.wfp_kill_switch.engage(&core_exe, None);
+                            }
+                            self.kill_switch_locked = true;
+                            self.append_log("WARNING: avel-core.exe exited unexpectedly while Kill-Switch is ON.");
+                            self.schedule_kill_switch_retry();
+                        } else {
+                            self.wfp_kill_switch.disarm();
+                            self.kill_switch_locked = false;
+                            self.append_log("WARNING: avel-core.exe exited unexpectedly. Disconnected.");
+                        }
                         self.update_status_and_tray();
                     }
                 }
@@ -2850,24 +3022,43 @@ impl AppContext {
         let Some(idx) = self.selected_node_index() else {
             return;
         };
+        let orig_key = self.state.nodes[idx].identity_key();
         let old_name = self.state.nodes[idx].name.clone();
-        if let Some(new_name) = show_rename_dialog(self.hwnd, self.dpi, self.font_ui, &old_name) {
-            if new_name != old_name {
-                self.state.nodes[idx].name = new_name.clone();
-                let old_target = format!("node:{}", old_name);
-                let new_target = format!("node:{}", new_name);
-                for rule in &mut self.state.custom_rules {
-                    if rule.target == old_target {
-                        rule.target = new_target.clone();
-                    }
-                }
-                let _ = self.state.save();
-                self.state.selected_index = idx;
-                self.rebuild_node_list();
-                self.rebuild_rule_list(None);
-                self.append_log(&format!("Renamed server '{}' -> '{}'.", old_name, new_name));
+        self.pending_modals
+            .push_back(PendingModal::RenameNode { orig_key, old_name });
+    }
+
+    unsafe fn apply_rename_node(
+        &mut self,
+        orig_key: &NodeIdentityKey,
+        old_name: &str,
+        new_name: String,
+    ) {
+        if new_name == old_name {
+            return;
+        }
+        let Some(idx) = self
+            .state
+            .nodes
+            .iter()
+            .position(|n| n.identity_key() == *orig_key)
+        else {
+            self.append_log("Server was modified or removed while renaming.");
+            return;
+        };
+        self.state.nodes[idx].name = new_name.clone();
+        let old_target = format!("node:{}", old_name);
+        let new_target = format!("node:{}", new_name);
+        for rule in &mut self.state.custom_rules {
+            if rule.target == old_target {
+                rule.target = new_target.clone();
             }
         }
+        let _ = self.state.save();
+        self.state.selected_index = idx;
+        self.rebuild_node_list();
+        self.rebuild_rule_list(None);
+        self.append_log(&format!("Renamed server '{}' -> '{}'.", old_name, new_name));
     }
 
     unsafe fn on_edit_selected_node(&mut self) {
@@ -2875,145 +3066,70 @@ impl AppContext {
             return;
         };
         let orig = self.state.nodes[idx].clone();
-        if let Some(updated) = show_edit_node_dialog(
-            self.hwnd,
-            self.dpi,
-            self.font_ui,
-            self.font_mono,
-            &orig,
-        ) {
-            let old_name = orig.name.clone();
-            let new_name = updated.name.clone();
-            let net_changed = orig.address != updated.address
-                || orig.port != updated.port
-                || orig.uuid != updated.uuid
-                || orig.sni != updated.sni
-                || orig.network != updated.network
-                || orig.security != updated.security
-                || orig.path != updated.path
-                || orig.service_name != updated.service_name;
+        let orig_key = orig.identity_key();
+        self.pending_modals
+            .push_back(PendingModal::EditNode { orig_key, orig });
+    }
 
-            self.state.nodes[idx] = updated;
-            if new_name != old_name {
-                let old_target = format!("node:{}", old_name);
-                let new_target = format!("node:{}", new_name);
-                for rule in &mut self.state.custom_rules {
-                    if rule.target == old_target {
-                        rule.target = new_target.clone();
-                    }
+    unsafe fn apply_edit_node(
+        &mut self,
+        orig_key: &NodeIdentityKey,
+        orig: &VlessNode,
+        updated: VlessNode,
+    ) {
+        let Some(idx) = self
+            .state
+            .nodes
+            .iter()
+            .position(|n| n.identity_key() == *orig_key)
+        else {
+            self.append_log("Server was modified or removed while editing.");
+            return;
+        };
+        let old_name = orig.name.clone();
+        let new_name = updated.name.clone();
+        let new_key = updated.identity_key();
+        let net_changed = new_key != *orig_key;
+
+        self.state.nodes[idx] = updated;
+        if self.connected_node_key.as_ref() == Some(orig_key) {
+            self.connected_node_key = Some(new_key);
+        }
+        if new_name != old_name {
+            let old_target = format!("node:{}", old_name);
+            let new_target = format!("node:{}", new_name);
+            for rule in &mut self.state.custom_rules {
+                if rule.target == old_target {
+                    rule.target = new_target.clone();
                 }
             }
-            let _ = self.state.save();
-            self.state.selected_index = idx;
-            self.rebuild_node_list();
-            self.rebuild_rule_list(None);
-            if net_changed && self.connected {
-                self.append_log(&format!(
-                    "Updated server '{}'. Reconnect to apply changes.",
-                    new_name
-                ));
-            } else {
-                self.append_log(&format!("Updated server '{}'.", new_name));
-            }
+        }
+        let _ = self.state.save();
+        self.state.selected_index = idx;
+        self.rebuild_node_list();
+        self.rebuild_rule_list(None);
+        if net_changed && self.connected {
+            self.append_log(&format!(
+                "Updated server '{}'. Reconnect to apply changes.",
+                new_name
+            ));
+        } else {
+            self.append_log(&format!("Updated server '{}'.", new_name));
         }
     }
 
     unsafe fn show_node_context_menu(&mut self) {
-        let menu: HMENU = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
         let has_sel = self.selected_node_index().is_some();
-        let node_flag = if has_sel { MF_STRING } else { MF_STRING | MF_GRAYED };
-
-        let s_connect = to_wide("Connect");
-        let s_tcp_ping = to_wide("TCP Ping");
-        let s_real_ping = to_wide("Real Ping");
-        let s_import = to_wide("Import from Clipboard (Ctrl+V)");
-        let s_copy = to_wide("Copy URI");
-        let s_rename = to_wide("Rename...");
-        let s_edit = to_wide("Edit / Details...");
-        let s_remove = to_wide("Remove");
-
-        AppendMenuW(menu, node_flag, ID_CTX_CONNECT, s_connect.as_ptr());
-        AppendMenuW(menu, node_flag, ID_CTX_TCP_PING, s_tcp_ping.as_ptr());
-        AppendMenuW(menu, node_flag, ID_CTX_REAL_PING, s_real_ping.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, ID_CTX_IMPORT_CLIP, s_import.as_ptr());
-        AppendMenuW(menu, node_flag, ID_CTX_COPY_URI, s_copy.as_ptr());
-        AppendMenuW(menu, node_flag, ID_CTX_RENAME, s_rename.as_ptr());
-        AppendMenuW(menu, node_flag, ID_CTX_EDIT, s_edit.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, node_flag, ID_CTX_REMOVE, s_remove.as_ptr());
-
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(self.hwnd);
-        TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-            pt.x,
-            pt.y,
-            0,
-            self.hwnd,
-            null(),
-        );
-        DestroyMenu(menu);
+        self.pending_modals
+            .push_back(PendingModal::NodeContextMenu { has_sel });
     }
 
-    unsafe fn show_tray_menu(&self) {
-        let menu: HMENU = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        let s_open = to_wide("Open Window");
-        let s_toggle = to_wide(if self.connected { "Disconnect" } else { "Connect" });
-        let s_proxy = to_wide("Mode: System Proxy");
-        let s_tun = to_wide("Mode: TUN (all traffic)");
-        let s_exit = to_wide("Exit");
-
-        AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, s_open.as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, s_toggle.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_MODE_PROXY, s_proxy.as_ptr());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_MODE_TUN, s_tun.as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s_exit.as_ptr());
-
-        CheckMenuItem(
-            menu,
-            ID_TRAY_MODE_PROXY as u32,
-            MF_BYCOMMAND
-                | if self.state.mode == ProxyMode::SystemProxy {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                },
-        );
-        CheckMenuItem(
-            menu,
-            ID_TRAY_MODE_TUN as u32,
-            MF_BYCOMMAND
-                | if self.state.mode == ProxyMode::Tun {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                },
-        );
-
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(self.hwnd);
-        TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            0,
-            self.hwnd,
-            null(),
-        );
-        DestroyMenu(menu);
+    unsafe fn show_tray_menu(&mut self) {
+        self.pending_modals.push_back(PendingModal::TrayMenu {
+            connected: self.connected,
+            is_tun: self.state.mode == ProxyMode::Tun,
+            ks_locked: self.kill_switch_locked,
+        });
     }
 
     unsafe fn full_exit(&mut self) {
@@ -3023,7 +3139,7 @@ impl AppContext {
         self.disconnect();
         let _ = self.state.save();
         self.remove_tray_icon();
-        DestroyWindow(self.hwnd);
+        self.should_destroy = true;
     }
 
     unsafe fn cleanup_resources(&self) {
@@ -3048,23 +3164,6 @@ impl AppContext {
         if !self.hbr_bg.is_null() {
             DeleteObject(self.hbr_bg as _);
         }
-    }
-
-    unsafe fn paint_watermark_bg(&self, hdc: HDC) -> bool {
-        if self.hbr_bg.is_null() || hdc.is_null() {
-            return false;
-        }
-        let mut org = POINT { x: 0, y: 0 };
-        GetViewportOrgEx(hdc, &mut org);
-        SetBrushOrgEx(hdc, org.x, org.y, null_mut());
-        let rc = RECT {
-            left: 0,
-            top: 0,
-            right: self.bg_w,
-            bottom: self.bg_h,
-        };
-        FillRect(hdc, &rc, self.hbr_bg);
-        true
     }
 
     unsafe fn draw_node_list_item(&self, dis: &DRAWITEMSTRUCT) {
@@ -3285,451 +3384,728 @@ unsafe extern "system" fn listbox_deselect_proc(
     }
 }
 
+unsafe fn paint_watermark_handles(p: &PaintHandles, hdc: HDC) -> bool {
+    if p.hbr_bg.is_null() || hdc.is_null() {
+        return false;
+    }
+    let mut org = POINT { x: 0, y: 0 };
+    GetViewportOrgEx(hdc, &mut org);
+    SetBrushOrgEx(hdc, org.x, org.y, null_mut());
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: p.bg_w,
+        bottom: p.bg_h,
+    };
+    FillRect(hdc, &rc, p.hbr_bg);
+    true
+}
+
+unsafe fn run_pending_modals(hwnd: HWND, win: &AppWindow) {
+    loop {
+        let next = {
+            let Ok(mut ctx) = win.ctx.try_borrow_mut() else {
+                break;
+            };
+            ctx.pending_modals.pop_front()
+        };
+        let Some(modal) = next else {
+            break;
+        };
+        match modal {
+            PendingModal::Alert { text, title, flags } => {
+                msg_box(hwnd, &text, &title, flags);
+            }
+            PendingModal::ConfirmUpdate(rel) => {
+                let prompt = format!(
+                    "New version {} is available (current: v{}).\n\nDownload, verify Ed25519 signature + SHA256, and restart now?",
+                    rel.tag, APP_VERSION
+                );
+                if msg_box(hwnd, &prompt, "Update Available", MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    if let Ok(mut ctx) = win.ctx.try_borrow_mut() {
+                        ctx.start_update_download(rel);
+                    }
+                }
+            }
+            PendingModal::ConfirmDeleteSub { sub_id, prompt } => {
+                if msg_box(
+                    hwnd,
+                    &prompt,
+                    "Delete Subscription",
+                    MB_YESNO | MB_ICONQUESTION,
+                ) == IDYES
+                {
+                    if let Ok(mut ctx) = win.ctx.try_borrow_mut() {
+                        ctx.apply_delete_subscription(&sub_id);
+                    }
+                }
+            }
+            PendingModal::RenameNode { orig_key, old_name } => {
+                let (dpi, font_ui) = {
+                    let Ok(ctx) = win.ctx.try_borrow() else { continue; };
+                    (ctx.dpi, ctx.font_ui)
+                };
+                if let Some(new_name) = show_rename_dialog(hwnd, dpi, font_ui, &old_name) {
+                    if let Ok(mut ctx) = win.ctx.try_borrow_mut() {
+                        ctx.apply_rename_node(&orig_key, &old_name, new_name);
+                    }
+                }
+            }
+            PendingModal::EditNode { orig_key, orig } => {
+                let (dpi, font_ui, font_mono) = {
+                    let Ok(ctx) = win.ctx.try_borrow() else { continue; };
+                    (ctx.dpi, ctx.font_ui, ctx.font_mono)
+                };
+                if let Some(updated) = show_edit_node_dialog(hwnd, dpi, font_ui, font_mono, &orig) {
+                    if let Ok(mut ctx) = win.ctx.try_borrow_mut() {
+                        ctx.apply_edit_node(&orig_key, &orig, updated);
+                    }
+                }
+            }
+            PendingModal::BrowseExe => {
+                if let Some(exe_name) = browse_for_exe(hwnd) {
+                    if let Ok(ctx) = win.ctx.try_borrow() {
+                        ctx.append_rule_match_token(&exe_name);
+                    }
+                }
+            }
+            PendingModal::RunningProcessMenu { anchor, procs } => {
+                let menu: HMENU = CreatePopupMenu();
+                if menu.is_null() {
+                    continue;
+                }
+                if procs.is_empty() {
+                    let w = to_wide("(No user apps found)");
+                    AppendMenuW(menu, MF_STRING, 0, w.as_ptr());
+                } else {
+                    for (i, name) in procs.iter().take(40).enumerate() {
+                        let w = to_wide(name);
+                        AppendMenuW(menu, MF_STRING, i + 1, w.as_ptr());
+                    }
+                }
+                SetForegroundWindow(hwnd);
+                let chosen = TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                    anchor.left,
+                    anchor.bottom,
+                    0,
+                    hwnd,
+                    null(),
+                ) as usize;
+                DestroyMenu(menu);
+                if chosen >= 1 && chosen <= procs.len() {
+                    if let Ok(ctx) = win.ctx.try_borrow() {
+                        ctx.append_rule_match_token(&procs[chosen - 1]);
+                    }
+                }
+            }
+            PendingModal::NodeContextMenu { has_sel } => {
+                let menu: HMENU = CreatePopupMenu();
+                if menu.is_null() {
+                    continue;
+                }
+                let node_flag = if has_sel {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let s_connect = to_wide("Connect");
+                let s_tcp_ping = to_wide("TCP Ping");
+                let s_real_ping = to_wide("Real Ping");
+                let s_import = to_wide("Import from Clipboard (Ctrl+V)");
+                let s_copy = to_wide("Copy URI");
+                let s_rename = to_wide("Rename...");
+                let s_edit = to_wide("Edit / Details...");
+                let s_remove = to_wide("Remove");
+
+                AppendMenuW(menu, node_flag, ID_CTX_CONNECT, s_connect.as_ptr());
+                AppendMenuW(menu, node_flag, ID_CTX_TCP_PING, s_tcp_ping.as_ptr());
+                AppendMenuW(menu, node_flag, ID_CTX_REAL_PING, s_real_ping.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, ID_CTX_IMPORT_CLIP, s_import.as_ptr());
+                AppendMenuW(menu, node_flag, ID_CTX_COPY_URI, s_copy.as_ptr());
+                AppendMenuW(menu, node_flag, ID_CTX_RENAME, s_rename.as_ptr());
+                AppendMenuW(menu, node_flag, ID_CTX_EDIT, s_edit.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, node_flag, ID_CTX_REMOVE, s_remove.as_ptr());
+
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    null(),
+                );
+                DestroyMenu(menu);
+            }
+            PendingModal::TrayMenu {
+                connected,
+                is_tun,
+                ks_locked,
+            } => {
+                let menu: HMENU = CreatePopupMenu();
+                if menu.is_null() {
+                    continue;
+                }
+                let s_open = to_wide("Open Window");
+                let s_toggle = to_wide(if connected {
+                    "Disconnect"
+                } else if ks_locked {
+                    "Unlock Kill-Switch"
+                } else {
+                    "Connect"
+                });
+                let s_proxy = to_wide("Mode: System Proxy");
+                let s_tun = to_wide("Mode: TUN (all traffic)");
+                let s_exit = to_wide("Exit");
+
+                AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, s_open.as_ptr());
+                AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, s_toggle.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, ID_TRAY_MODE_PROXY, s_proxy.as_ptr());
+                AppendMenuW(menu, MF_STRING, ID_TRAY_MODE_TUN, s_tun.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, s_exit.as_ptr());
+
+                CheckMenuItem(
+                    menu,
+                    ID_TRAY_MODE_PROXY as u32,
+                    MF_BYCOMMAND | if !is_tun { MF_CHECKED } else { MF_UNCHECKED },
+                );
+                CheckMenuItem(
+                    menu,
+                    ID_TRAY_MODE_TUN as u32,
+                    MF_BYCOMMAND | if is_tun { MF_CHECKED } else { MF_UNCHECKED },
+                );
+
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                SetForegroundWindow(hwnd);
+                TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    null(),
+                );
+                DestroyMenu(menu);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppContext;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AppWindow;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let ctx = &mut *ptr;
+    let win = &*ptr;
 
-    if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
-        ctx.tray_added = false;
-        ctx.add_tray_icon();
-        ctx.update_status_and_tray();
-        return 0;
-    }
-
+    // Pure paint / color / measure messages only read immutable PaintHandles (never conflict with RefCell).
     match msg {
         WM_ERASEBKGND => {
-            if ctx.paint_watermark_bg(wparam as HDC) {
+            if paint_watermark_handles(&win.paint, wparam as HDC) {
                 return 1;
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_PRINTCLIENT => {
-            if ctx.paint_watermark_bg(wparam as HDC) {
+            if paint_watermark_handles(&win.paint, wparam as HDC) {
                 return 0;
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let child = lparam as HWND;
-            if child != ctx.h_edit_log && !ctx.hbr_bg.is_null() {
+            if child != win.paint.h_edit_log && !win.paint.hbr_bg.is_null() {
                 let hdc = wparam as HDC;
                 SetBkMode(hdc, TRANSPARENT as i32);
-                if child == ctx.h_lbl_version {
+                if child == win.paint.h_lbl_version {
                     SetTextColor(hdc, 0x0078_7878);
                 }
                 let mut pt = POINT { x: 0, y: 0 };
                 MapWindowPoints(child, hwnd, &mut pt, 1);
                 SetBrushOrgEx(hdc, -pt.x, -pt.y, null_mut());
-                return ctx.hbr_bg as LRESULT;
+                return win.paint.hbr_bg as LRESULT;
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_MEASUREITEM => {
             if lparam != 0 {
                 let mis = &mut *(lparam as *mut MEASUREITEMSTRUCT);
                 if mis.CtlID == ID_LIST_NODES as u32 {
-                    mis.itemHeight = scale_dpi(18, ctx.dpi) as u32;
+                    mis.itemHeight = scale_dpi(18, win.paint.dpi) as u32;
                     return 1;
                 }
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_DRAWITEM => {
             if lparam != 0 {
                 let dis = &*(lparam as *const DRAWITEMSTRUCT);
                 if dis.CtlID == ID_LIST_NODES as u32 {
-                    ctx.draw_node_list_item(dis);
-                    return 1;
-                }
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_LBUTTONDOWN => {
-            if ctx.active_tab == 0 {
-                SendMessageW(ctx.h_list_nodes, LB_SETCURSEL, usize::MAX, 0);
-            } else if ctx.active_tab == 1 {
-                SendMessageW(ctx.h_list_rules, LB_SETCURSEL, usize::MAX, 0);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CLOSE => {
-            if !ctx.exiting {
-                ShowWindow(hwnd, SW_HIDE);
-                return 0;
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_ENDSESSION => {
-            ctx.disconnect();
-            let _ = ctx.state.save();
-            0
-        }
-        WM_DESTROY => {
-            ctx.disconnect();
-            ctx.remove_tray_icon();
-            PostQuitMessage(0);
-            0
-        }
-        WM_SHOW_EXISTING => {
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            ctx.prompt_pending_update_if_any();
-            0
-        }
-        WM_UI_EVENT => {
-            ctx.drain_ui_events();
-            0
-        }
-        WM_NODE_CTXMENU => {
-            ctx.show_node_context_menu();
-            0
-        }
-        WM_TRAYICON => {
-            let ev = (lparam & 0xFFFF) as u32;
-            match ev {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                    ShowWindow(hwnd, SW_SHOW);
-                    SetForegroundWindow(hwnd);
-                    ctx.prompt_pending_update_if_any();
-                }
-                WM_RBUTTONUP => {
-                    ctx.show_tray_menu();
-                }
-                _ => {}
-            }
-            0
-        }
-        WM_POWERBROADCAST => {
-            let pbt = wparam as u32;
-            if pbt == PBT_APMSUSPEND {
-                if ctx.state.reconnect_after_sleep && ctx.connected {
-                    ctx.was_connected_before_sleep = true;
-                    ctx.append_log("Entering sleep: stopping Xray...");
-                    ctx.disconnect();
-                }
-            } else if pbt == PBT_APMRESUMEAUTOMATIC {
-                if ctx.state.reconnect_after_sleep && ctx.was_connected_before_sleep {
-                    ctx.was_connected_before_sleep = false;
-                    ctx.append_log("Resumed from sleep: reconnecting in 2.5s...");
-                    SetTimer(hwnd, TIMER_RESUME_RECONNECT, 2500, None);
-                }
-            }
-            1
-        }
-        WM_TIMER => {
-            if wparam == TIMER_RESUME_RECONNECT {
-                KillTimer(hwnd, TIMER_RESUME_RECONNECT);
-                if !ctx.connected && !ctx.state.nodes.is_empty() {
-                    ctx.connect();
-                }
-            } else if wparam == TIMER_STATS {
-                ctx.on_stats_tick();
-            } else if wparam == TIMER_SUB_INIT {
-                KillTimer(hwnd, TIMER_SUB_INIT);
-                ctx.check_due_subscription_updates();
-            } else if wparam == TIMER_SUB_AUTO {
-                ctx.check_due_subscription_updates();
-            } else if wparam == TIMER_UPDATE_CHECK {
-                KillTimer(hwnd, TIMER_UPDATE_CHECK);
-                ctx.start_update_check(true);
-            }
-            0
-        }
-        WM_NOTIFY => {
-            if lparam != 0 {
-                let nm = &*(lparam as *const NMHDR);
-                if nm.idFrom == ID_TAB_MAIN && nm.code == TCN_SELCHANGE {
-                    let sel = SendMessageW(ctx.h_tab, TCM_GETCURSEL, 0, 0);
-                    if sel >= 0 {
-                        ctx.switch_tab(sel as usize);
+                    if let Ok(ctx) = win.ctx.try_borrow() {
+                        ctx.draw_node_list_item(dis);
+                        return 1;
                     }
                 }
             }
-            0
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let code = ((wparam >> 16) & 0xFFFF) as u32;
-            match id {
-                ID_EDIT_SUB => {
-                    if code == CBN_SELCHANGE {
-                        let sel = SendMessageW(ctx.h_edit_sub, CB_GETCURSEL, 0, 0);
+        _ => {}
+    }
+
+    // Borrow AppContext mutably; if a synchronous re-entrant Win32 callback arrives mid-mutation,
+    // defer UI event drains cleanly and delegate standard messages to DefWindowProcW (zero aliasing UB).
+    let result = {
+        let Ok(mut ctx) = win.ctx.try_borrow_mut() else {
+            if msg == WM_UI_EVENT {
+                win.pending_ui_drain.set(true);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+
+        if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
+            ctx.tray_added = false;
+            ctx.last_tray_tip.clear();
+            ctx.add_tray_icon();
+            ctx.update_status_and_tray();
+            return 0;
+        }
+
+        let res = match msg {
+            WM_LBUTTONDOWN => {
+                if ctx.active_tab == 0 {
+                    SendMessageW(ctx.h_list_nodes, LB_SETCURSEL, usize::MAX, 0);
+                } else if ctx.active_tab == 1 {
+                    SendMessageW(ctx.h_list_rules, LB_SETCURSEL, usize::MAX, 0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_CLOSE => {
+                if !ctx.exiting {
+                    ShowWindow(hwnd, SW_HIDE);
+                    ctx.update_status_and_tray();
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_ENDSESSION => {
+                ctx.disconnect();
+                let _ = ctx.state.save();
+                0
+            }
+            WM_DESTROY => {
+                ctx.disconnect();
+                ctx.remove_tray_icon();
+                PostQuitMessage(0);
+                0
+            }
+            WM_SHOW_EXISTING => {
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+                ctx.on_stats_tick();
+                ctx.update_status_and_tray();
+                ctx.prompt_pending_update_if_any();
+                0
+            }
+            WM_UI_EVENT => {
+                ctx.drain_ui_events();
+                0
+            }
+            WM_NODE_CTXMENU => {
+                ctx.show_node_context_menu();
+                0
+            }
+            WM_TRAYICON => {
+                let ev = (lparam & 0xFFFF) as u32;
+                match ev {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        ShowWindow(hwnd, SW_SHOW);
+                        SetForegroundWindow(hwnd);
+                        ctx.on_stats_tick();
+                        ctx.update_status_and_tray();
+                        ctx.prompt_pending_update_if_any();
+                    }
+                    WM_RBUTTONUP => {
+                        ctx.show_tray_menu();
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_POWERBROADCAST => {
+                let pbt = wparam as u32;
+                if pbt == PBT_APMSUSPEND {
+                    if ctx.state.reconnect_after_sleep && ctx.connected {
+                        ctx.was_connected_before_sleep = true;
+                        let keep_ks = ctx.state.mode == ProxyMode::Tun && ctx.state.kill_switch;
+                        ctx.append_log("Entering sleep: stopping Xray...");
+                        ctx.disconnect_inner(keep_ks);
+                    }
+                } else if pbt == PBT_APMRESUMEAUTOMATIC {
+                    if ctx.state.reconnect_after_sleep && ctx.was_connected_before_sleep {
+                        ctx.was_connected_before_sleep = false;
+                        ctx.append_log("Resumed from sleep: reconnecting in 2.5s...");
+                        SetTimer(hwnd, TIMER_RESUME_RECONNECT, 2500, None);
+                    }
+                }
+                1
+            }
+            WM_TIMER => {
+                if wparam == TIMER_RESUME_RECONNECT {
+                    KillTimer(hwnd, TIMER_RESUME_RECONNECT);
+                    if !ctx.connected && !ctx.state.nodes.is_empty() {
+                        ctx.connect();
+                    }
+                } else if wparam == TIMER_CRASH_RECONNECT {
+                    KillTimer(hwnd, TIMER_CRASH_RECONNECT);
+                    if ctx.kill_switch_locked && !ctx.connected && !ctx.state.nodes.is_empty() {
+                        ctx.connect();
+                    }
+                } else if wparam == TIMER_STATS {
+                    ctx.on_stats_tick();
+                } else if wparam == TIMER_SUB_INIT {
+                    KillTimer(hwnd, TIMER_SUB_INIT);
+                    ctx.check_due_subscription_updates();
+                } else if wparam == TIMER_SUB_AUTO {
+                    ctx.check_due_subscription_updates();
+                } else if wparam == TIMER_UPDATE_CHECK {
+                    KillTimer(hwnd, TIMER_UPDATE_CHECK);
+                    ctx.start_update_check(true);
+                }
+                0
+            }
+            WM_NOTIFY => {
+                if lparam != 0 {
+                    let nm = &*(lparam as *const NMHDR);
+                    if nm.idFrom == ID_TAB_MAIN && nm.code == TCN_SELCHANGE {
+                        let sel = SendMessageW(ctx.h_tab, TCM_GETCURSEL, 0, 0);
                         if sel >= 0 {
-                            if let Some(sub_id) = ctx.sub_combo_ids.get(sel as usize).cloned() {
-                                if let Some(sub) =
-                                    ctx.state.subscriptions.iter().find(|s| s.id == sub_id)
-                                {
-                                    ctx.active_sub_id = Some(sub_id);
-                                    ctx.state.subscription_url = sub.url.clone();
-                                    let _ = ctx.state.save();
+                            ctx.switch_tab(sel as usize);
+                        }
+                    }
+                }
+                0
+            }
+            WM_COMMAND => {
+                let id = wparam & 0xFFFF;
+                let code = ((wparam >> 16) & 0xFFFF) as u32;
+                match id {
+                    ID_EDIT_SUB => {
+                        if code == CBN_SELCHANGE {
+                            let sel = SendMessageW(ctx.h_edit_sub, CB_GETCURSEL, 0, 0);
+                            if sel >= 0 {
+                                if let Some(sub_id) = ctx.sub_combo_ids.get(sel as usize).cloned() {
+                                    let sub_url = ctx
+                                        .state
+                                        .subscriptions
+                                        .iter()
+                                        .find(|s| s.id == sub_id)
+                                        .map(|s| s.url.clone());
+                                    if let Some(url) = sub_url {
+                                        ctx.active_sub_id = Some(sub_id);
+                                        ctx.state.subscription_url = url;
+                                        let _ = ctx.state.save();
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                ID_BTN_FETCH => ctx.on_fetch_subscription(),
-                ID_BTN_SUB_ADD => ctx.on_add_nodes_action(),
-                ID_BTN_SUB_DEL => ctx.on_delete_subscription(),
-                ID_BTN_PING => ctx.on_ping_all(),
-                ID_BTN_REAL_PING => ctx.on_real_ping_toggle(),
-                ID_BTN_DEL | ID_CTX_REMOVE => ctx.on_remove_selected_node(),
-                ID_CTX_CONNECT => {
-                    if let Some(idx) = ctx.selected_node_index() {
-                        let clicked_key = ctx
-                            .state
-                            .nodes
-                            .get(idx)
-                            .map(|n| n.identity_key());
-                        if !(ctx.connected
-                            && clicked_key.is_some()
-                            && ctx.connected_node_key == clicked_key)
-                        {
-                            ctx.state.selected_index = idx;
-                            let _ = ctx.state.save();
-                            if ctx.connected {
-                                ctx.reconnect_if_connected();
-                            } else {
-                                ctx.connect();
-                            }
-                        }
-                    }
-                }
-                ID_CTX_TCP_PING => {
-                    if let Some(idx) = ctx.selected_node_index() {
-                        ctx.on_ping_single(idx);
-                    }
-                }
-                ID_CTX_REAL_PING => {
-                    if let Some(idx) = ctx.selected_node_index() {
-                        ctx.on_real_ping_single(idx);
-                    }
-                }
-                ID_CTX_IMPORT_CLIP => ctx.on_import_from_clipboard(),
-                ID_CTX_COPY_URI => ctx.on_copy_selected_uri(),
-                ID_CTX_RENAME => ctx.on_rename_selected_node(),
-                ID_CTX_EDIT => ctx.on_edit_selected_node(),
-                ID_LIST_NODES => {
-                    if code == LBN_SELCHANGE {
-                        let sel = SendMessageW(ctx.h_list_nodes, LB_GETCURSEL, 0, 0);
-                        if sel >= 0 {
-                            ctx.state.selected_index = sel as usize;
-                            let _ = ctx.state.save();
-                        }
-                    } else if code == LBN_DBLCLK {
-                        let sel = SendMessageW(ctx.h_list_nodes, LB_GETCURSEL, 0, 0);
-                        if sel >= 0 {
-                            let idx = sel as usize;
+                    ID_BTN_FETCH => ctx.on_fetch_subscription(),
+                    ID_BTN_SUB_ADD => ctx.on_add_nodes_action(),
+                    ID_BTN_SUB_DEL => ctx.on_delete_subscription(),
+                    ID_BTN_PING => ctx.on_ping_all(),
+                    ID_BTN_REAL_PING => ctx.on_real_ping_toggle(),
+                    ID_BTN_DEL | ID_CTX_REMOVE => ctx.on_remove_selected_node(),
+                    ID_CTX_CONNECT => {
+                        if let Some(idx) = ctx.selected_node_index() {
                             let clicked_key = ctx
                                 .state
                                 .nodes
                                 .get(idx)
                                 .map(|n| n.identity_key());
-                            if ctx.connected && clicked_key.is_some() && ctx.connected_node_key == clicked_key {
-                                return 0;
-                            }
-                            ctx.state.selected_index = idx;
-                            let _ = ctx.state.save();
-                            if ctx.connected {
-                                ctx.reconnect_if_connected();
-                            } else {
-                                ctx.connect();
+                            if !(ctx.connected
+                                && clicked_key.is_some()
+                                && ctx.connected_node_key == clicked_key)
+                            {
+                                ctx.state.selected_index = idx;
+                                let _ = ctx.state.save();
+                                if ctx.connected {
+                                    ctx.reconnect_if_connected();
+                                } else {
+                                    ctx.connect();
+                                }
                             }
                         }
                     }
-                }
-                ID_BTN_TOGGLE | ID_TRAY_TOGGLE => {
-                    if ctx.connected {
-                        ctx.disconnect();
-                    } else {
-                        ctx.connect();
+                    ID_CTX_TCP_PING => {
+                        if let Some(idx) = ctx.selected_node_index() {
+                            ctx.on_ping_single(idx);
+                        }
                     }
-                }
-                ID_RADIO_PROXY | ID_TRAY_MODE_PROXY => {
-                    if ctx.state.mode != ProxyMode::SystemProxy {
-                        ctx.state.mode = ProxyMode::SystemProxy;
-                        SendMessageW(ctx.h_radio_proxy, BM_SETCHECK, 1, 0);
-                        SendMessageW(ctx.h_radio_tun, BM_SETCHECK, 0, 0);
-                        let _ = ctx.state.save();
-                        ctx.update_status_and_tray();
-                        ctx.reconnect_if_connected();
+                    ID_CTX_REAL_PING => {
+                        if let Some(idx) = ctx.selected_node_index() {
+                            ctx.on_real_ping_single(idx);
+                        }
                     }
-                }
-                ID_RADIO_TUN | ID_TRAY_MODE_TUN => {
-                    ctx.select_tun_mode();
-                }
-                ID_COMBO_ROUTE => {
-                    if code == CBN_SELCHANGE {
-                        let idx = SendMessageW(ctx.h_combo_route, CB_GETCURSEL, 0, 0) as i32;
-                        let next = RoutingPreset::from_index(idx);
-                        if next != ctx.state.routing {
-                            ctx.state.routing = next;
+                    ID_CTX_IMPORT_CLIP => ctx.on_import_from_clipboard(),
+                    ID_CTX_COPY_URI => ctx.on_copy_selected_uri(),
+                    ID_CTX_RENAME => ctx.on_rename_selected_node(),
+                    ID_CTX_EDIT => ctx.on_edit_selected_node(),
+                    ID_LIST_NODES => {
+                        if code == LBN_SELCHANGE {
+                            let sel = SendMessageW(ctx.h_list_nodes, LB_GETCURSEL, 0, 0);
+                            if sel >= 0 {
+                                ctx.state.selected_index = sel as usize;
+                                let _ = ctx.state.save();
+                            }
+                        } else if code == LBN_DBLCLK {
+                            let sel = SendMessageW(ctx.h_list_nodes, LB_GETCURSEL, 0, 0);
+                            if sel >= 0 {
+                                let idx = sel as usize;
+                                let clicked_key = ctx
+                                    .state
+                                    .nodes
+                                    .get(idx)
+                                    .map(|n| n.identity_key());
+                                if ctx.connected && clicked_key.is_some() && ctx.connected_node_key == clicked_key {
+                                    return 0;
+                                }
+                                ctx.state.selected_index = idx;
+                                let _ = ctx.state.save();
+                                if ctx.connected {
+                                    ctx.reconnect_if_connected();
+                                } else {
+                                    ctx.connect();
+                                }
+                            }
+                        }
+                    }
+                    ID_BTN_TOGGLE | ID_TRAY_TOGGLE => {
+                        if ctx.connected || ctx.kill_switch_locked {
+                            ctx.disconnect();
+                        } else {
+                            ctx.connect();
+                        }
+                    }
+                    ID_RADIO_PROXY | ID_TRAY_MODE_PROXY => {
+                        if ctx.state.mode != ProxyMode::SystemProxy {
+                            ctx.state.mode = ProxyMode::SystemProxy;
+                            SendMessageW(ctx.h_radio_proxy, BM_SETCHECK, 1, 0);
+                            SendMessageW(ctx.h_radio_tun, BM_SETCHECK, 0, 0);
+                            ctx.wfp_kill_switch.disarm();
+                            ctx.kill_switch_locked = false;
                             let _ = ctx.state.save();
-                            ctx.append_log(&format!("Routing preset: {}", next.short_label()));
                             ctx.update_status_and_tray();
                             ctx.reconnect_if_connected();
                         }
                     }
-                }
-                ID_BTN_OPEN_ROUTING => {
-                    ctx.switch_tab(1);
-                }
-                ID_BTN_RULES => {
-                    ensure_default_custom_routing();
-                    open_file_in_notepad(&custom_routing_path());
-                }
-                ID_COMBO_DEFAULT => {
-                    if code == CBN_SELCHANGE {
-                        let idx = SendMessageW(ctx.h_combo_default, CB_GETCURSEL, 0, 0) as i32;
-                        ctx.state.custom_default_action = if idx == 1 {
-                            RuleDefaultAction::Direct
-                        } else {
-                            RuleDefaultAction::Proxy
-                        };
-                        let _ = ctx.state.save();
+                    ID_RADIO_TUN | ID_TRAY_MODE_TUN => {
+                        ctx.select_tun_mode();
                     }
-                }
-                ID_LIST_RULES => {
-                    if code == LBN_DBLCLK {
-                        ctx.on_toggle_selected_rule();
+                    ID_COMBO_ROUTE => {
+                        if code == CBN_SELCHANGE {
+                            let idx = SendMessageW(ctx.h_combo_route, CB_GETCURSEL, 0, 0) as i32;
+                            let next = RoutingPreset::from_index(idx);
+                            if next != ctx.state.routing {
+                                ctx.state.routing = next;
+                                let _ = ctx.state.save();
+                                ctx.append_log(&format!("Routing preset: {}", next.short_label()));
+                                ctx.update_status_and_tray();
+                                ctx.reconnect_if_connected();
+                            }
+                        }
                     }
-                }
-                ID_BTN_RULE_APPLY => ctx.on_apply_rules(),
-                ID_BTN_RULE_TOGGLE => ctx.on_toggle_selected_rule(),
-                ID_BTN_RULE_UP => ctx.on_move_selected_rule(-1),
-                ID_BTN_RULE_DOWN => ctx.on_move_selected_rule(1),
-                ID_BTN_RULE_DEL => ctx.on_delete_selected_rule(),
-                ID_BTN_RULE_ADD => ctx.on_add_rule(),
-                ID_BTN_SETTINGS_APPLY => ctx.on_apply_settings(),
-                ID_BTN_SETTINGS_RESET => ctx.on_reset_settings(),
-                ID_CHK_SNIFFING => {
-                    let chk = SendMessageW(ctx.h_chk_sniffing, BM_GETCHECK, 0, 0) != 0;
-                    EnableWindow(ctx.h_chk_dest_override, if chk { 1 } else { 0 });
-                }
-                ID_BTN_UPDATE_GEO => ctx.on_update_geo(),
-                ID_BTN_CHECK_UPDATE => ctx.on_check_updates(),
-                ID_BTN_OPEN_FOLDER => open_folder_in_explorer(&app_base_dir()),
-                ID_BTN_RULE_BROWSE => {
-                    if let Some(exe_name) = browse_for_exe(hwnd) {
-                        ctx.append_rule_match_token(&exe_name);
+                    ID_BTN_OPEN_ROUTING => {
+                        ctx.switch_tab(1);
                     }
-                }
-                ID_BTN_RULE_PROCS => {
-                    ctx.show_running_process_menu();
-                }
-                ID_BTN_PRESET_RU => {
-                    let has_ru_dom = ctx
-                        .state
-                        .custom_rules
-                        .iter()
-                        .any(|r| r.value.contains("geosite:category-ru"));
-                    if !has_ru_dom {
-                        ctx.state.custom_rules.push(RoutingRule {
-                            enabled: true,
-                            kind: RuleMatchKind::Domain,
-                            value: "geosite:category-ru, regexp:\\.ru$, regexp:\\.su$, regexp:\\.xn--p1ai$".to_string(),
-                            target: "direct".to_string(),
-                        });
+                    ID_BTN_RULES => {
+                        ensure_default_custom_routing();
+                        open_file_in_notepad(&custom_routing_path());
                     }
-                    let has_ru_ip = ctx
-                        .state
-                        .custom_rules
-                        .iter()
-                        .any(|r| r.value.contains("geoip:ru"));
-                    if !has_ru_ip {
-                        ctx.state.custom_rules.push(RoutingRule {
-                            enabled: true,
-                            kind: RuleMatchKind::Ip,
-                            value: "geoip:ru".to_string(),
-                            target: "direct".to_string(),
-                        });
+                    ID_COMBO_DEFAULT => {
+                        if code == CBN_SELCHANGE {
+                            let idx = SendMessageW(ctx.h_combo_default, CB_GETCURSEL, 0, 0) as i32;
+                            ctx.state.custom_default_action = if idx == 1 {
+                                RuleDefaultAction::Direct
+                            } else {
+                                RuleDefaultAction::Proxy
+                            };
+                            let _ = ctx.state.save();
+                        }
                     }
-                    let _ = ctx.state.save();
-                    let last = ctx.state.custom_rules.len().saturating_sub(1);
-                    ctx.rebuild_rule_list(Some(last));
-                }
-                ID_BTN_PRESET_ADS => {
-                    let has_ads = ctx
-                        .state
-                        .custom_rules
-                        .iter()
-                        .any(|r| r.value.contains("category-ads-all"));
-                    if !has_ads {
-                        ctx.state.custom_rules.push(RoutingRule {
-                            enabled: true,
-                            kind: RuleMatchKind::Domain,
-                            value: "geosite:category-ads-all".to_string(),
-                            target: "block".to_string(),
-                        });
+                    ID_LIST_RULES => {
+                        if code == LBN_DBLCLK {
+                            ctx.on_toggle_selected_rule();
+                        }
+                    }
+                    ID_BTN_RULE_APPLY => ctx.on_apply_rules(),
+                    ID_BTN_RULE_TOGGLE => ctx.on_toggle_selected_rule(),
+                    ID_BTN_RULE_UP => ctx.on_move_selected_rule(-1),
+                    ID_BTN_RULE_DOWN => ctx.on_move_selected_rule(1),
+                    ID_BTN_RULE_DEL => ctx.on_delete_selected_rule(),
+                    ID_BTN_RULE_ADD => ctx.on_add_rule(),
+                    ID_BTN_SETTINGS_APPLY => ctx.on_apply_settings(),
+                    ID_BTN_SETTINGS_RESET => ctx.on_reset_settings(),
+                    ID_CHK_SNIFFING => {
+                        let chk = SendMessageW(ctx.h_chk_sniffing, BM_GETCHECK, 0, 0) != 0;
+                        EnableWindow(ctx.h_chk_dest_override, if chk { 1 } else { 0 });
+                    }
+                    ID_BTN_UPDATE_GEO => ctx.on_update_geo(),
+                    ID_BTN_CHECK_UPDATE => ctx.on_check_updates(),
+                    ID_BTN_OPEN_FOLDER => open_folder_in_explorer(&app_base_dir()),
+                    ID_BTN_RULE_BROWSE => {
+                        ctx.pending_modals.push_back(PendingModal::BrowseExe);
+                    }
+                    ID_BTN_RULE_PROCS => {
+                        ctx.queue_running_process_menu();
+                    }
+                    ID_BTN_PRESET_RU => {
+                        let has_ru_dom = ctx
+                            .state
+                            .custom_rules
+                            .iter()
+                            .any(|r| r.value.contains("geosite:category-ru"));
+                        if !has_ru_dom {
+                            ctx.state.custom_rules.push(RoutingRule {
+                                enabled: true,
+                                kind: RuleMatchKind::Domain,
+                                value: "geosite:category-ru, regexp:\\.ru$, regexp:\\.su$, regexp:\\.xn--p1ai$".to_string(),
+                                target: "direct".to_string(),
+                            });
+                        }
+                        let has_ru_ip = ctx
+                            .state
+                            .custom_rules
+                            .iter()
+                            .any(|r| r.value.contains("geoip:ru"));
+                        if !has_ru_ip {
+                            ctx.state.custom_rules.push(RoutingRule {
+                                enabled: true,
+                                kind: RuleMatchKind::Ip,
+                                value: "geoip:ru".to_string(),
+                                target: "direct".to_string(),
+                            });
+                        }
                         let _ = ctx.state.save();
                         let last = ctx.state.custom_rules.len().saturating_sub(1);
                         ctx.rebuild_rule_list(Some(last));
                     }
-                }
-                ID_CHK_SLEEP => {
-                    let chk = SendMessageW(ctx.h_chk_sleep, BM_GETCHECK, 0, 0) != 0;
-                    ctx.state.reconnect_after_sleep = chk;
-                    let _ = ctx.state.save();
-                }
-                ID_CHK_AUTOSTART => {
-                    let chk = SendMessageW(ctx.h_chk_autostart, BM_GETCHECK, 0, 0) != 0;
-                    match set_autostart(chk) {
-                        Ok(msg) => ctx.append_log(msg),
-                        Err(e) => {
-                            ctx.append_log(&format!("Autostart error: {}", e));
-                            SendMessageW(
-                                ctx.h_chk_autostart,
-                                BM_SETCHECK,
-                                if !chk { 1 } else { 0 },
-                                0,
-                            );
+                    ID_BTN_PRESET_ADS => {
+                        let has_ads = ctx
+                            .state
+                            .custom_rules
+                            .iter()
+                            .any(|r| r.value.contains("category-ads-all"));
+                        if !has_ads {
+                            ctx.state.custom_rules.push(RoutingRule {
+                                enabled: true,
+                                kind: RuleMatchKind::Domain,
+                                value: "geosite:category-ads-all".to_string(),
+                                target: "block".to_string(),
+                            });
+                            let _ = ctx.state.save();
+                            let last = ctx.state.custom_rules.len().saturating_sub(1);
+                            ctx.rebuild_rule_list(Some(last));
                         }
                     }
-                }
-                ID_CHK_KILLSWITCH => {
-                    let chk = SendMessageW(ctx.h_chk_killswitch, BM_GETCHECK, 0, 0) != 0;
-                    if chk != ctx.state.kill_switch {
-                        ctx.state.kill_switch = chk;
+                    ID_CHK_SLEEP => {
+                        let chk = SendMessageW(ctx.h_chk_sleep, BM_GETCHECK, 0, 0) != 0;
+                        ctx.state.reconnect_after_sleep = chk;
                         let _ = ctx.state.save();
-                        ctx.append_log(if chk {
-                            "Kill-Switch (WFP allexceptlan) enabled."
-                        } else {
-                            "Kill-Switch disabled (standard DNS + misconfigtun protection)."
-                        });
-                        ctx.update_status_and_tray();
-                        if ctx.state.mode == ProxyMode::Tun {
-                            ctx.reconnect_if_connected();
+                    }
+                    ID_CHK_AUTOSTART => {
+                        let chk = SendMessageW(ctx.h_chk_autostart, BM_GETCHECK, 0, 0) != 0;
+                        match set_autostart(chk) {
+                            Ok(msg) => ctx.append_log(msg),
+                            Err(e) => {
+                                ctx.append_log(&format!("Autostart error: {}", e));
+                                SendMessageW(
+                                    ctx.h_chk_autostart,
+                                    BM_SETCHECK,
+                                    if !chk { 1 } else { 0 },
+                                    0,
+                                );
+                            }
                         }
                     }
+                    ID_CHK_KILLSWITCH => {
+                        let chk = SendMessageW(ctx.h_chk_killswitch, BM_GETCHECK, 0, 0) != 0;
+                        if chk != ctx.state.kill_switch {
+                            ctx.state.kill_switch = chk;
+                            let _ = ctx.state.save();
+                            if !chk {
+                                KillTimer(hwnd, TIMER_CRASH_RECONNECT);
+                                ctx.wfp_kill_switch.disarm();
+                                ctx.kill_switch_locked = false;
+                                ctx.crash_retry_count = 0;
+                                ctx.append_log("Kill-Switch disabled (WFP fail-closed lock released).");
+                            } else {
+                                ctx.append_log("Kill-Switch (fail-closed WFP allexceptlan) enabled.");
+                            }
+                            ctx.update_status_and_tray();
+                            if ctx.state.mode == ProxyMode::Tun {
+                                ctx.reconnect_if_connected();
+                            }
+                        }
+                    }
+                    ID_BTN_ELEVATE => {
+                        let was_conn = ctx.connected;
+                        ctx.trigger_uac_relaunch(was_conn, false);
+                    }
+                    ID_BTN_CLEAR_LOG => {
+                        ctx.log_lines.clear();
+                        set_text(ctx.h_edit_log, "");
+                    }
+                    ID_TRAY_SHOW => {
+                        ShowWindow(hwnd, SW_SHOW);
+                        SetForegroundWindow(hwnd);
+                        ctx.on_stats_tick();
+                        ctx.update_status_and_tray();
+                        ctx.prompt_pending_update_if_any();
+                    }
+                    ID_TRAY_EXIT => {
+                        ctx.full_exit();
+                    }
+                    _ => {}
                 }
-                ID_BTN_ELEVATE => {
-                    ctx.trigger_uac_relaunch(ctx.connected, false);
-                }
-                ID_BTN_CLEAR_LOG => {
-                    ctx.log_lines.clear();
-                    set_text(ctx.h_edit_log, "");
-                }
-                ID_TRAY_SHOW => {
-                    ShowWindow(hwnd, SW_SHOW);
-                    SetForegroundWindow(hwnd);
-                    ctx.prompt_pending_update_if_any();
-                }
-                ID_TRAY_EXIT => {
-                    ctx.full_exit();
-                }
-                _ => {}
+                0
             }
-            0
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        };
+
+        if ctx.should_destroy {
+            ctx.should_destroy = false;
+            win.pending_destroy.set(true);
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        res
+    };
+
+    // Execute queued modal dialogs/menus and deferred destroy with zero active RefCell borrows.
+    run_pending_modals(hwnd, win);
+    if win.pending_ui_drain.replace(false) {
+        PostMessageW(hwnd, WM_UI_EVENT, 0, 0);
     }
+    if win.pending_destroy.replace(false) {
+        DestroyWindow(hwnd);
+    }
+    result
 }
 
 unsafe fn mk_ctrl(

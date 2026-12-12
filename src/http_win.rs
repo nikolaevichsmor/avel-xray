@@ -1,18 +1,19 @@
 use crate::sys_proxy::to_wide;
 use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CUSTOM,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_URL, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -301,7 +302,8 @@ fn fetch_subscription_inner(
             return Err("WinHttpOpenRequest failed".to_string());
         }
 
-        let w_hdrs = if send_hwid {
+        // Never send device HWID headers over unencrypted HTTP.
+        let w_hdrs = if send_hwid && is_https {
             Some(to_wide(&build_hwid_headers()))
         } else {
             None
@@ -527,19 +529,88 @@ const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/nikolaevichsmor/avel-xray/releases/latest";
 const GEOIP_URL: &str =
     "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geoip/geoip-lite.dat";
+const GEOIP_SHA256_URL: &str =
+    "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geoip/geoip-lite.dat.sha256sum";
 const GEOSITE_URL: &str =
     "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geosite/geosite.dat";
+const GEOSITE_SHA256_URL: &str =
+    "https://raw.githubusercontent.com/XTLS/Xray-rules-dat/release/geosite/geosite.dat.sha256sum";
 
-// Stream an HTTPS download to a temp file and atomically replace `dest`.
+// Embedded Ed25519 public key matching avel-release.pub (verifies SHA256SUMS.txt.sig).
+const RELEASE_SIGNING_PUBKEY: [u8; 32] = [
+    0xe0, 0x6f, 0xe7, 0xe4, 0x9f, 0xac, 0x36, 0x28,
+    0x4b, 0xb0, 0xfb, 0x9d, 0x4e, 0x6a, 0x2a, 0xaa,
+    0xc1, 0x2f, 0x14, 0x54, 0x7f, 0xeb, 0xa8, 0x9d,
+    0x82, 0xb0, 0x6d, 0xc8, 0x2b, 0x03, 0x48, 0xf9,
+];
+
+fn extract_https_host(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.split('@').last()?.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn is_allowed_github_release_url(url: &str) -> bool {
+    let Some(host) = extract_https_host(url) else {
+        return false;
+    };
+    host == "github.com"
+        || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
+fn is_allowed_geo_url(url: &str) -> bool {
+    let Some(host) = extract_https_host(url) else {
+        return false;
+    };
+    host == "raw.githubusercontent.com"
+        || host == "github.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
+unsafe fn verify_final_https_host(
+    h_req: *mut core::ffi::c_void,
+    host_check: fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut buf = vec![0u16; 2048];
+    let mut buf_bytes = (buf.len() * 2) as u32;
+    if WinHttpQueryOption(
+        h_req,
+        WINHTTP_OPTION_URL,
+        buf.as_mut_ptr() as *mut _,
+        &mut buf_bytes,
+    ) == 0
+    {
+        return Ok(());
+    }
+    let chars = (buf_bytes as usize / 2).min(buf.len());
+    let final_url = String::from_utf16_lossy(&buf[..chars])
+        .trim_end_matches('\0')
+        .to_string();
+    if !final_url.starts_with("https://") || !host_check(&final_url) {
+        return Err(format!("Blocked redirect to untrusted URL: {}", final_url));
+    }
+    Ok(())
+}
+
+// Stream an HTTPS download to a temp file, optionally verify SHA-256 on the fly, and atomically replace `dest`.
 fn download_https_asset(
     url: &str,
     dest: &Path,
     user_agent: &str,
     min_bytes: usize,
     max_bytes: usize,
+    host_check: fn(&str) -> bool,
+    expected_sha256: Option<&str>,
 ) -> Result<usize, String> {
-    if !url.starts_with("https://") {
-        return Err("Asset URL must use HTTPS".to_string());
+    if !url.starts_with("https://") || !host_check(url) {
+        return Err(format!("Untrusted or non-HTTPS asset URL: {}", url));
     }
     let w_url = to_wide(url);
     let mut host_buf = vec![0u16; 512];
@@ -616,6 +687,13 @@ fn download_https_asset(
             return Err(format!("Network error downloading {}", host));
         }
 
+        if let Err(e) = verify_final_https_host(h_req, host_check) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            return Err(e);
+        }
+
         let mut status_code: u32 = 0;
         let mut status_len: u32 = 4;
         WinHttpQueryHeaders(
@@ -644,6 +722,7 @@ fn download_https_asset(
             }
         };
         let mut writer = BufWriter::with_capacity(65536, file);
+        let mut hasher = Sha256::new();
         let mut total: usize = 0;
         let mut chunk = vec![0u8; 65536];
         let mut dl_err: Option<String> = None;
@@ -679,10 +758,12 @@ fn download_https_asset(
             if read_now == 0 {
                 break;
             }
-            if let Err(e) = writer.write_all(&chunk[..read_now as usize]) {
+            let slice = &chunk[..read_now as usize];
+            if let Err(e) = writer.write_all(slice) {
                 dl_err = Some(format!("Disk write error: {}", e));
                 break;
             }
+            hasher.update(slice);
             total += read_now as usize;
         }
 
@@ -706,6 +787,16 @@ fn download_https_asset(
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("Downloaded file is unexpectedly small ({} bytes)", total));
         }
+        if let Some(expected) = expected_sha256 {
+            let actual = hasher.finalize_hex();
+            if actual != expected.to_ascii_lowercase() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!(
+                    "SHA256 mismatch: expected {}, got {}",
+                    expected, actual
+                ));
+            }
+        }
         if let Err(e) = std::fs::rename(&tmp, dest) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("Failed to replace {}: {}", dest.display(), e));
@@ -714,18 +805,59 @@ fn download_https_asset(
     }
 }
 
+fn parse_first_sha256(text: &str) -> Option<String> {
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        let token = line.trim().split_whitespace().next()?;
+        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
 pub fn update_geo_databases(core_dir: &Path, user_agent: &str) -> Result<(usize, usize), String> {
+    let geoip_sum_raw = fetch_https_bytes(
+        GEOIP_SHA256_URL,
+        user_agent,
+        None,
+        4096,
+        is_allowed_geo_url,
+    )
+    .map_err(|e| format!("geoip.dat.sha256sum: {}", e))?;
+    let geoip_expected = parse_first_sha256(&String::from_utf8_lossy(&geoip_sum_raw))
+        .ok_or_else(|| "Invalid geoip-lite.dat.sha256sum format".to_string())?;
+
+    let geosite_sum_raw = fetch_https_bytes(
+        GEOSITE_SHA256_URL,
+        user_agent,
+        None,
+        4096,
+        is_allowed_geo_url,
+    )
+    .map_err(|e| format!("geosite.dat.sha256sum: {}", e))?;
+    let geosite_expected = parse_first_sha256(&String::from_utf8_lossy(&geosite_sum_raw))
+        .ok_or_else(|| "Invalid geosite.dat.sha256sum format".to_string())?;
+
     let geoip_path = core_dir.join("geoip.dat");
     let geosite_path = core_dir.join("geosite.dat");
-    let geoip_len =
-        download_https_asset(GEOIP_URL, &geoip_path, user_agent, MIN_GEO_BYTES, MAX_GEO_BYTES)
-            .map_err(|e| format!("geoip.dat: {}", e))?;
+    let geoip_len = download_https_asset(
+        GEOIP_URL,
+        &geoip_path,
+        user_agent,
+        MIN_GEO_BYTES,
+        MAX_GEO_BYTES,
+        is_allowed_geo_url,
+        Some(&geoip_expected),
+    )
+    .map_err(|e| format!("geoip.dat: {}", e))?;
     let geosite_len = download_https_asset(
         GEOSITE_URL,
         &geosite_path,
         user_agent,
         MIN_GEO_BYTES,
         MAX_GEO_BYTES,
+        is_allowed_geo_url,
+        Some(&geosite_expected),
     )
     .map_err(|e| format!("geosite.dat: {}", e))?;
     Ok((geoip_len, geosite_len))
@@ -737,6 +869,16 @@ pub struct ReleaseInfo {
     pub zip_name: String,
     pub zip_url: String,
     pub sums_url: String,
+    pub sig_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedUpdate {
+    pub zip_path: PathBuf,
+    pub zip_sha256: String,
+    pub exe_sha256: String,
+    pub core_sha256: String,
+    pub wintun_sha256: String,
 }
 
 pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
@@ -760,14 +902,19 @@ pub fn is_newer_version(current: &str, remote: &str) -> bool {
     }
 }
 
-fn fetch_https_text(
+fn is_allowed_github_api_url(url: &str) -> bool {
+    extract_https_host(url).as_deref() == Some("api.github.com")
+}
+
+fn fetch_https_bytes(
     url: &str,
     user_agent: &str,
     extra_headers: Option<&str>,
     max_bytes: usize,
-) -> Result<String, String> {
-    if !url.starts_with("https://") {
-        return Err("URL must use HTTPS".to_string());
+    host_check: fn(&str) -> bool,
+) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") || !host_check(url) {
+        return Err(format!("Untrusted or non-HTTPS URL: {}", url));
     }
     let w_url = to_wide(url);
     let mut host_buf = vec![0u16; 512];
@@ -849,6 +996,13 @@ fn fetch_https_text(
             return Err(format!("Network request to {} failed", host));
         }
 
+        if let Err(e) = verify_final_https_host(h_req, host_check) {
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_connect);
+            WinHttpCloseHandle(h_session);
+            return Err(e);
+        }
+
         let mut status_code: u32 = 0;
         let mut status_len: u32 = 4;
         WinHttpQueryHeaders(
@@ -902,17 +1056,19 @@ fn fetch_https_text(
         WinHttpCloseHandle(h_req);
         WinHttpCloseHandle(h_connect);
         WinHttpCloseHandle(h_session);
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes)
     }
 }
 
 pub fn check_latest_release(user_agent: &str) -> Result<ReleaseInfo, String> {
-    let body = fetch_https_text(
+    let body_bytes = fetch_https_bytes(
         GITHUB_LATEST_RELEASE_URL,
         user_agent,
         Some("Accept: application/vnd.github+json\r\n"),
         512 * 1024,
+        is_allowed_github_api_url,
     )?;
+    let body = String::from_utf8_lossy(&body_bytes);
     let root: Value =
         serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub JSON: {}", e))?;
     let tag = root
@@ -925,6 +1081,7 @@ pub fn check_latest_release(user_agent: &str) -> Result<ReleaseInfo, String> {
     let mut zip_name = String::new();
     let mut zip_url = String::new();
     let mut sums_url = String::new();
+    let mut sig_url = String::new();
 
     if let Some(assets) = root.get("assets").and_then(|v| v.as_array()) {
         for a in assets {
@@ -933,7 +1090,7 @@ pub fn check_latest_release(user_agent: &str) -> Result<ReleaseInfo, String> {
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if !url.starts_with("https://") {
+            if !is_allowed_github_release_url(url) {
                 continue;
             }
             if name.ends_with("windows-x64.zip") {
@@ -941,6 +1098,8 @@ pub fn check_latest_release(user_agent: &str) -> Result<ReleaseInfo, String> {
                 zip_url = url.to_string();
             } else if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
                 sums_url = url.to_string();
+            } else if name.eq_ignore_ascii_case("SHA256SUMS.txt.sig") {
+                sig_url = url.to_string();
             }
         }
     }
@@ -950,6 +1109,7 @@ pub fn check_latest_release(user_agent: &str) -> Result<ReleaseInfo, String> {
         zip_name,
         zip_url,
         sums_url,
+        sig_url,
     })
 }
 
@@ -968,21 +1128,77 @@ fn find_expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
     None
 }
 
+pub fn verify_release_signature(message: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+    let raw_sig: [u8; 64] = if sig_bytes.len() == 64 {
+        sig_bytes
+            .try_into()
+            .map_err(|_| "Invalid Ed25519 signature length".to_string())?
+    } else {
+        // Also accept base64-encoded 64-byte signature if wrapped as ASCII text
+        let cleaned: String = String::from_utf8_lossy(sig_bytes)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(cleaned.as_bytes())
+            .map_err(|_| "Invalid Ed25519 signature encoding".to_string())?;
+        decoded
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Invalid Ed25519 signature length (expected 64 bytes)".to_string())?
+    };
+
+    let vk = VerifyingKey::from_bytes(&RELEASE_SIGNING_PUBKEY)
+        .map_err(|e| format!("Invalid embedded signing key: {}", e))?;
+    let sig = Signature::from_bytes(&raw_sig);
+    vk.verify_strict(message, &sig)
+        .map_err(|_| "Ed25519 signature verification failed for SHA256SUMS.txt".to_string())
+}
+
 pub fn download_and_verify_release(
     rel: &ReleaseInfo,
     dest_zip: &Path,
     user_agent: &str,
-) -> Result<(), String> {
+) -> Result<VerifiedUpdate, String> {
     if rel.zip_url.is_empty() || rel.zip_name.is_empty() {
-        return Err("Release does not include a windows-x64.zip archive.".to_string());
+        return Err("Release does not include a trusted windows-x64.zip archive.".to_string());
     }
     if rel.sums_url.is_empty() {
         return Err("Release does not include SHA256SUMS.txt for verification.".to_string());
     }
-    let sums_text = fetch_https_text(&rel.sums_url, user_agent, None, 64 * 1024)
-        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?;
-    let expected = find_expected_sha256(&sums_text, &rel.zip_name)
+    if rel.sig_url.is_empty() {
+        return Err("Release does not include SHA256SUMS.txt.sig (Ed25519 signature).".to_string());
+    }
+
+    let sums_bytes = fetch_https_bytes(
+        &rel.sums_url,
+        user_agent,
+        None,
+        64 * 1024,
+        is_allowed_github_release_url,
+    )
+    .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?;
+    let sig_bytes = fetch_https_bytes(
+        &rel.sig_url,
+        user_agent,
+        None,
+        1024,
+        is_allowed_github_release_url,
+    )
+    .map_err(|e| format!("Failed to fetch SHA256SUMS.txt.sig: {}", e))?;
+
+    // Cryptographically verify SHA256SUMS.txt with embedded Ed25519 key BEFORE trusting any hash.
+    verify_release_signature(&sums_bytes, &sig_bytes)?;
+
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let zip_sha256 = find_expected_sha256(&sums_text, &rel.zip_name)
         .ok_or_else(|| format!("SHA256 entry for {} not found in SHA256SUMS.txt", rel.zip_name))?;
+    let exe_sha256 = find_expected_sha256(&sums_text, "avel-xray/avel.exe")
+        .ok_or_else(|| "SHA256 entry for avel-xray/avel.exe not found in SHA256SUMS.txt".to_string())?;
+    let core_sha256 = find_expected_sha256(&sums_text, "avel-xray/core/avel-core.exe")
+        .ok_or_else(|| "SHA256 entry for avel-xray/core/avel-core.exe not found in SHA256SUMS.txt".to_string())?;
+    let wintun_sha256 = find_expected_sha256(&sums_text, "avel-xray/core/wintun.dll")
+        .ok_or_else(|| "SHA256 entry for avel-xray/core/wintun.dll not found in SHA256SUMS.txt".to_string())?;
 
     if let Some(parent) = dest_zip.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -993,18 +1209,18 @@ pub fn download_and_verify_release(
         user_agent,
         MIN_UPDATE_ZIP_BYTES,
         MAX_UPDATE_ZIP_BYTES,
+        is_allowed_github_release_url,
+        Some(&zip_sha256),
     )
     .map_err(|e| format!("Failed to download {}: {}", rel.zip_name, e))?;
 
-    let actual = sha256_file_hex(dest_zip)?;
-    if actual != expected {
-        let _ = std::fs::remove_file(dest_zip);
-        return Err(format!(
-            "SHA256 mismatch for {}: expected {}, got {}",
-            rel.zip_name, expected, actual
-        ));
-    }
-    Ok(())
+    Ok(VerifiedUpdate {
+        zip_path: dest_zip.to_path_buf(),
+        zip_sha256,
+        exe_sha256,
+        core_sha256,
+        wintun_sha256,
+    })
 }
 
 // Self-contained FIPS 180-4 SHA-256 (avoids extra crate dependencies).
@@ -1144,23 +1360,6 @@ impl Sha256 {
     }
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let f = File::open(path).map_err(|e| format!("Failed to open {}: {}", path.display(), e))?;
-    let mut reader = BufReader::with_capacity(65536, f);
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("SHA256 read error: {}", e))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize_hex())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1175,8 +1374,9 @@ mod tests {
         );
         assert!(is_newer_version("0.1.0", "v0.1.1"));
         assert!(is_newer_version("0.1.1", "v0.2.0"));
-        assert!(!is_newer_version("0.1.1", "v0.1.1"));
-        assert!(!is_newer_version("0.1.1", "v0.1.0"));
+        assert!(is_newer_version("0.3.0", "v1.0.0"));
+        assert!(!is_newer_version("1.0.0", "v1.0.0"));
+        assert!(!is_newer_version("1.0.0", "v0.3.0"));
     }
 
     #[test]
@@ -1186,5 +1386,37 @@ mod tests {
         let ui = format_subscription_userinfo("upload=1073741824; download=2147483648; total=107374182400; expire=0")
             .unwrap();
         assert_eq!(ui, "3.0 GB / 100 GB");
+    }
+
+    #[test]
+    fn release_domain_pinning_and_ed25519_verification_reject_tampering() {
+        assert!(is_allowed_github_release_url(
+            "https://github.com/nikolaevichsmor/avel-xray/releases/download/v1.0.0/avel-xray-v1.0.0-windows-x64.zip"
+        ));
+        assert!(is_allowed_github_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/asset"
+        ));
+        assert!(!is_allowed_github_release_url("http://github.com/evil.zip"));
+        assert!(!is_allowed_github_release_url("https://evil.example.com/avel.zip"));
+        assert!(!is_allowed_github_release_url("https://github.com.evil.com/avel.zip"));
+
+        // Embedded public key must verify genuine OpenSSL Ed25519 signatures and reject tampering
+        assert!(VerifyingKey::from_bytes(&RELEASE_SIGNING_PUBKEY).is_ok());
+        let valid_b64 = b"mizUOAXtG5UT0MOTvKokNWd/wmsZkIsJHmCQV0pxQYvOep62X/Ba/wSyMrbjb6KoanYP479B9uvSSE00/wY0Bw==";
+        let valid_raw = base64::engine::general_purpose::STANDARD.decode(valid_b64).unwrap();
+        assert!(verify_release_signature(b"avel-xray-ed25519-selftest-v1", &valid_raw).is_ok());
+        assert!(verify_release_signature(b"avel-xray-ed25519-selftest-v1", valid_b64).is_ok());
+        assert!(verify_release_signature(b"avel-xray-ed25519-selftest-v2", &valid_raw).is_err());
+        assert!(verify_release_signature(b"test", &[0u8; 64]).is_err());
+        assert!(verify_release_signature(b"test", b"short").is_err());
+
+        // Geo .sha256sum parser check
+        let sum = parse_first_sha256(
+            "a3ee80fa999f9d2bebfd0aa84b076ad7dad26db9b075dcf9162dfa74c311682b  geoip-lite.dat\n",
+        );
+        assert_eq!(
+            sum.as_deref(),
+            Some("a3ee80fa999f9d2bebfd0aa84b076ad7dad26db9b075dcf9162dfa74c311682b")
+        );
     }
 }

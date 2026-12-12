@@ -15,6 +15,8 @@ mod ping;
 #[cfg(windows)]
 mod sys_proxy;
 #[cfg(windows)]
+mod wfp_killswitch;
+#[cfg(windows)]
 mod xray_proc;
 
 #[cfg(unix)]

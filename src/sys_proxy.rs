@@ -528,10 +528,10 @@ pub fn open_folder_in_explorer(dir: &std::path::Path) {
 }
 
 // Spawn a detached System32 PowerShell helper that waits for this process to exit,
-// extracts the verified release zip over avel.exe and core/ (preserving state.json),
-// cleans up _update/, and relaunches the updated binary.
+// re-verifies SHA-256 of the zip and extracted binaries (closing TOCTOU), backs up current
+// files for rollback on error, replaces binaries (preserving state.json), and relaunches.
 pub fn spawn_self_update_helper(
-    zip_path: &std::path::Path,
+    upd: &crate::http_win::VerifiedUpdate,
     app_dir: &std::path::Path,
     reconnect_after: bool,
 ) -> Result<(), String> {
@@ -542,48 +542,97 @@ $pidToWait = [int]$env:AVEL_UPD_PID
 $zip = $env:AVEL_UPD_ZIP
 $dst = $env:AVEL_UPD_DIR
 $reconn = $env:AVEL_UPD_RECONNECT
+$expZip = $env:AVEL_UPD_ZIP_SHA.ToLower()
+$expExe = $env:AVEL_UPD_EXE_SHA.ToLower()
+$expCore = $env:AVEL_UPD_CORE_SHA.ToLower()
+$expWintun = $env:AVEL_UPD_WINTUN_SHA.ToLower()
+
+function Assert-Sha256($path, $expected) {
+    if ([string]::IsNullOrEmpty($expected)) { return }
+    $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $expected) {
+        throw "SHA256 mismatch for $path"
+    }
+}
+
 for ($i = 0; $i -lt 100; $i++) {
     if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 150
 }
 Start-Sleep -Milliseconds 250
+
+Assert-Sha256 $zip $expZip
 $updDir = Split-Path -Parent $zip
 $extDir = Join-Path $updDir 'extracted'
+$bakDir = Join-Path $updDir 'backup'
 if (Test-Path $extDir) { Remove-Item -Recurse -Force $extDir }
+if (Test-Path $bakDir) { Remove-Item -Recurse -Force $bakDir }
 Expand-Archive -Path $zip -DestinationPath $extDir -Force
+
 $srcRoot = Join-Path $extDir 'avel-xray'
 if (-not (Test-Path (Join-Path $srcRoot 'avel.exe'))) { $srcRoot = $extDir }
 $newExe = Join-Path $srcRoot 'avel.exe'
-if (-not (Test-Path $newExe)) { exit 1 }
-Copy-Item -Path $newExe -Destination (Join-Path $dst 'avel.exe') -Force
+if (-not (Test-Path $newExe)) { throw 'Missing avel.exe in update archive' }
+Assert-Sha256 $newExe $expExe
+
 $srcCore = Join-Path $srcRoot 'core'
+$newCore = Join-Path $srcCore 'avel-core.exe'
+$newWintun = Join-Path $srcCore 'wintun.dll'
+if (Test-Path $newCore) { Assert-Sha256 $newCore $expCore }
+if (Test-Path $newWintun) { Assert-Sha256 $newWintun $expWintun }
+
+# Back up current binaries so any copy failure rolls back cleanly
+New-Item -ItemType Directory -Force -Path (Join-Path $bakDir 'core') | Out-Null
+$dstExe = Join-Path $dst 'avel.exe'
 $dstCore = Join-Path $dst 'core'
-if (Test-Path $srcCore) {
-    New-Item -ItemType Directory -Force -Path $dstCore | Out-Null
-    foreach ($f in @('avel-core.exe', 'wintun.dll', 'geoip.dat', 'geosite.dat')) {
-        $p = Join-Path $srcCore $f
-        if (Test-Path $p) { Copy-Item -Path $p -Destination (Join-Path $dstCore $f) -Force }
+if (Test-Path $dstExe) { Copy-Item -Path $dstExe -Destination (Join-Path $bakDir 'avel.exe') -Force }
+foreach ($f in @('avel-core.exe', 'wintun.dll')) {
+    $cur = Join-Path $dstCore $f
+    if (Test-Path $cur) { Copy-Item -Path $cur -Destination (Join-Path (Join-Path $bakDir 'core') $f) -Force }
+}
+
+try {
+    Copy-Item -Path $newExe -Destination $dstExe -Force
+    if (Test-Path $srcCore) {
+        New-Item -ItemType Directory -Force -Path $dstCore | Out-Null
+        foreach ($f in @('avel-core.exe', 'wintun.dll', 'geoip.dat', 'geosite.dat')) {
+            $p = Join-Path $srcCore $f
+            if (Test-Path $p) { Copy-Item -Path $p -Destination (Join-Path $dstCore $f) -Force }
+        }
     }
+    foreach ($doc in @('LICENSE', 'THIRD_PARTY_LICENSES.txt', 'avel-release.pub')) {
+        $p = Join-Path $srcRoot $doc
+        if (Test-Path $p) { Copy-Item -Path $p -Destination (Join-Path $dst $doc) -Force }
+    }
+} catch {
+    # Roll back binaries on partial failure
+    $bakExe = Join-Path $bakDir 'avel.exe'
+    if (Test-Path $bakExe) { Copy-Item -Path $bakExe -Destination $dstExe -Force -ErrorAction SilentlyContinue }
+    foreach ($f in @('avel-core.exe', 'wintun.dll')) {
+        $b = Join-Path (Join-Path $bakDir 'core') $f
+        if (Test-Path $b) { Copy-Item -Path $b -Destination (Join-Path $dstCore $f) -Force -ErrorAction SilentlyContinue }
+    }
+    throw
 }
-foreach ($doc in @('LICENSE', 'THIRD_PARTY_LICENSES.txt')) {
-    $p = Join-Path $srcRoot $doc
-    if (Test-Path $p) { Copy-Item -Path $p -Destination (Join-Path $dst $doc) -Force }
-}
+
 Remove-Item -Recurse -Force $updDir -ErrorAction SilentlyContinue
-$exePath = Join-Path $dst 'avel.exe'
 if ($reconn -eq '1') {
-    Start-Process -FilePath $exePath -ArgumentList '--autoconnect'
+    Start-Process -FilePath $dstExe -ArgumentList '--autoconnect'
 } else {
-    Start-Process -FilePath $exePath
+    Start-Process -FilePath $dstExe
 }
 "#;
 
     Command::new(&ps)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
         .env("AVEL_UPD_PID", std::process::id().to_string())
-        .env("AVEL_UPD_ZIP", zip_path)
+        .env("AVEL_UPD_ZIP", &upd.zip_path)
         .env("AVEL_UPD_DIR", app_dir)
         .env("AVEL_UPD_RECONNECT", if reconnect_after { "1" } else { "0" })
+        .env("AVEL_UPD_ZIP_SHA", &upd.zip_sha256)
+        .env("AVEL_UPD_EXE_SHA", &upd.exe_sha256)
+        .env("AVEL_UPD_CORE_SHA", &upd.core_sha256)
+        .env("AVEL_UPD_WINTUN_SHA", &upd.wintun_sha256)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed to start update helper: {}", e))?;
@@ -701,13 +750,67 @@ pub fn browse_for_exe(owner: HWND) -> Option<String> {
     None
 }
 
-fn has_autostart_task() -> bool {
-    Command::new(system32_exe("schtasks.exe"))
-        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutostartStatus {
+    Disabled,
+    EnabledCurrentExe,
+    EnabledOtherPath(String),
+}
+
+fn normalize_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if let Ok(canon) = std::fs::canonicalize(trimmed) {
+        let s = canon.to_string_lossy().to_string();
+        return s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn extract_exe_from_cmdline(cmd: &str) -> String {
+    let s = cmd.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    s.split_whitespace().next().unwrap_or(s).to_string()
+}
+
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn query_autostart_task_exe() -> Option<String> {
+    let out = Command::new(system32_exe("schtasks.exe"))
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // schtasks /XML may emit UTF-16LE (BOM FF FE) or UTF-8/ASCII
+    let xml = if out.stdout.len() >= 2 && out.stdout[0] == 0xFF && out.stdout[1] == 0xFE {
+        let u16s: Vec<u16> = out.stdout[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let end = xml[start..].find("</Command>")? + start;
+    let cmd = decode_xml_entities(xml[start..end].trim());
+    if cmd.is_empty() {
+        None
+    } else {
+        Some(extract_exe_from_cmdline(&cmd))
+    }
 }
 
 fn delete_autostart_task() {
@@ -717,19 +820,44 @@ fn delete_autostart_task() {
         .output();
 }
 
-fn has_run_key_autostart() -> bool {
+fn query_run_key_autostart_exe() -> Option<String> {
     unsafe {
         let mut hkey: HKEY = null_mut();
         let subkey = to_wide(RUN_SUBKEY);
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
-            return false;
+            return None;
         }
         let val_name = to_wide(AUTOSTART_VAL_NAME);
         let mut typ: u32 = 0;
         let mut sz: u32 = 0;
         let rc = RegQueryValueExW(hkey, val_name.as_ptr(), null_mut(), &mut typ, null_mut(), &mut sz);
+        if rc != 0 || sz < 2 || sz > 4096 {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (sz as usize + 1) / 2];
+        let mut actual = (buf.len() * 2) as u32;
+        let rc2 = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            &mut typ,
+            buf.as_mut_ptr() as *mut u8,
+            &mut actual,
+        );
         RegCloseKey(hkey);
-        rc == 0 && sz > 0
+        if rc2 != 0 || actual < 2 {
+            return None;
+        }
+        let chars = (actual as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..chars])
+            .trim_end_matches('\0')
+            .to_string();
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(extract_exe_from_cmdline(&s))
+        }
     }
 }
 
@@ -765,8 +893,27 @@ fn set_run_key_autostart(enable: bool, cmd_opt: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
+pub fn autostart_status() -> AutostartStatus {
+    let cur = std::env::current_exe()
+        .map(|p| normalize_exe_path(&p.to_string_lossy()))
+        .unwrap_or_default();
+    if let Some(task_exe) = query_autostart_task_exe() {
+        if !cur.is_empty() && normalize_exe_path(&task_exe) == cur {
+            return AutostartStatus::EnabledCurrentExe;
+        }
+        return AutostartStatus::EnabledOtherPath(task_exe);
+    }
+    if let Some(run_exe) = query_run_key_autostart_exe() {
+        if !cur.is_empty() && normalize_exe_path(&run_exe) == cur {
+            return AutostartStatus::EnabledCurrentExe;
+        }
+        return AutostartStatus::EnabledOtherPath(run_exe);
+    }
+    AutostartStatus::Disabled
+}
+
 pub fn is_autostart_enabled() -> bool {
-    has_run_key_autostart() || has_autostart_task()
+    autostart_status() == AutostartStatus::EnabledCurrentExe
 }
 
 // Use Task Scheduler (/RL HIGHEST) when elevated so TUN autostart needs no UAC prompt;
