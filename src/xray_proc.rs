@@ -1,4 +1,6 @@
-use crate::model::{core_binary_path, core_dir, runtime_config_path, MemoryProfile};
+use crate::model::{
+    core_binary_path, core_dir, runtime_config_path, write_private_file, MemoryProfile,
+};
 use crate::sys_proxy::find_adapter_luid;
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream};
@@ -29,6 +31,7 @@ pub struct XrayStartOpts {
     pub expect_startup_log: bool,
     pub ready_port: u16,
     pub is_tun: bool,
+    pub uses_geo: bool,
 }
 
 pub struct XrayRunner {
@@ -54,7 +57,8 @@ impl XrayRunner {
         let cdir = core_dir();
         let xray = core_binary_path()?;
         let cfg_path = runtime_config_path();
-        std::fs::write(&cfg_path, config_json).map_err(|e| format!("Failed to write config: {}", e))?;
+        write_private_file(&cfg_path, config_json)
+            .map_err(|e| format!("Failed to write config: {}", e))?;
 
         let out = Command::new(&xray)
             .args(["run", "-test", "-c"])
@@ -101,7 +105,8 @@ impl XrayRunner {
             .stderr(Stdio::piped());
         match opts.memory_profile {
             MemoryProfile::LowRam => {
-                cmd.env("GOGC", "50").env("GOMEMLIMIT", "48MiB");
+                let mem_limit = if opts.uses_geo { "96MiB" } else { "48MiB" };
+                cmd.env("GOGC", "50").env("GOMEMLIMIT", mem_limit);
             }
             MemoryProfile::Performance => {
                 cmd.env("GOGC", "100").env_remove("GOMEMLIMIT");
@@ -486,6 +491,7 @@ mod tests {
                     expect_startup_log: true,
                     ready_port: st.socks_port,
                     is_tun: false,
+                    uses_geo: false,
                 },
                 log_tx,
                 || {},
@@ -539,6 +545,7 @@ mod tests {
                     expect_startup_log: st.log_level.emits_startup_line(),
                     ready_port: st.socks_port,
                     is_tun: false,
+                    uses_geo: false,
                 },
                 log_tx,
                 || {},

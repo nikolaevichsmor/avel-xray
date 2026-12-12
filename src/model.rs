@@ -367,6 +367,26 @@ fn default_network() -> String {
     "tcp".to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NodeIdentityKey {
+    pub protocol: String,
+    pub uuid: String,
+    pub address: String,
+    pub port: u16,
+    pub network: String,
+    pub security: String,
+    pub sni: String,
+    pub pbk: String,
+    pub sid: String,
+    pub host: String,
+    pub path: String,
+    pub service_name: String,
+    pub mode: String,
+    pub flow: String,
+    pub ss_method: String,
+    pub proxy_user: String,
+}
+
 impl VlessNode {
     pub fn protocol_tag(&self) -> String {
         match self.protocol.as_str() {
@@ -381,7 +401,7 @@ impl VlessNode {
             "vmess" => {
                 let net = if self.network.is_empty() { "tcp" } else { &self.network };
                 if self.security == "tls" {
-                    format!("vmess/{}", net)
+                    format!("vmess/{}+tls", net)
                 } else {
                     format!("vmess/{}", net)
                 }
@@ -389,7 +409,13 @@ impl VlessNode {
             "hysteria" => "hysteria2".to_string(),
             "wireguard" => "wireguard".to_string(),
             "socks" => "socks5".to_string(),
-            "http" => "http".to_string(),
+            "http" => {
+                if self.security == "tls" {
+                    "https".to_string()
+                } else {
+                    "http".to_string()
+                }
+            }
             _ => {
                 let sec = match self.security.as_str() {
                     "reality" => "reality",
@@ -401,7 +427,6 @@ impl VlessNode {
         }
     }
 
-    #[cfg(windows)]
     pub fn to_share_uri(&self) -> String {
         let raw = self.raw_uri.trim();
         if !raw.is_empty() && !raw.starts_with("vmess://") {
@@ -409,14 +434,14 @@ impl VlessNode {
                 Some(pos) => &raw[..pos],
                 None => raw,
             };
-            return format!("{}#{}", base, percent_encode_fragment(&self.name));
+            return format!("{}#{}", base, percent_encode_uri_component(&self.name));
         }
         let host = if self.address.contains(':') {
             format!("[{}]", self.address)
         } else {
             self.address.clone()
         };
-        let frag = percent_encode_fragment(&self.name);
+        let frag = percent_encode_uri_component(&self.name);
         match self.protocol.as_str() {
             "vmess" => {
                 use base64::Engine;
@@ -429,7 +454,13 @@ impl VlessNode {
                     "aid": "0",
                     "scy": if self.encryption.is_empty() { "auto" } else { &self.encryption },
                     "net": if self.network.is_empty() { "tcp" } else { &self.network },
-                    "type": if self.header_type.is_empty() { "none" } else { &self.header_type },
+                    "type": if self.network == "grpc" && self.mode == "multi" {
+                        "multi"
+                    } else if self.header_type.is_empty() {
+                        "none"
+                    } else {
+                        &self.header_type
+                    },
                     "host": self.host,
                     "path": if self.network == "grpc" && !self.service_name.is_empty() { &self.service_name } else { &self.path },
                     "tls": if self.security == "tls" { "tls" } else { "" },
@@ -443,7 +474,7 @@ impl VlessNode {
             "shadowsocks" => {
                 use base64::Engine;
                 let method = if self.ss_method.is_empty() {
-                    "aes-128-gcm"
+                    "aes-256-gcm"
                 } else {
                     &self.ss_method
                 };
@@ -451,56 +482,174 @@ impl VlessNode {
                     .encode(format!("{}:{}", method, self.uuid).as_bytes());
                 format!("ss://{}@{}:{}#{}", userinfo, host, self.port, frag)
             }
-            "trojan" => format!(
-                "trojan://{}@{}:{}?security={}&sni={}#{}",
-                self.uuid, host, self.port, self.security, self.sni, frag
-            ),
-            "hysteria" => format!(
-                "hy2://{}@{}:{}?sni={}#{}",
-                self.uuid, host, self.port, self.sni, frag
-            ),
-            "wireguard" => format!(
-                "wireguard://{}@{}:{}?publickey={}&address={}#{}",
-                self.uuid, host, self.port, self.pbk, self.wg_address, frag
-            ),
+            "trojan" => {
+                let mut params: Vec<String> = Vec::new();
+                push_query_param(&mut params, "security", if self.security.is_empty() { "tls" } else { &self.security });
+                push_query_param(&mut params, "type", if self.network.is_empty() { "tcp" } else { &self.network });
+                push_query_opt(&mut params, "sni", &self.sni);
+                push_query_opt(&mut params, "fp", &self.fp);
+                push_query_opt(&mut params, "pbk", &self.pbk);
+                push_query_opt(&mut params, "sid", &self.sid);
+                push_query_opt(&mut params, "spx", &self.spx);
+                push_query_opt(&mut params, "alpn", &self.alpn);
+                if self.allow_insecure {
+                    push_query_param(&mut params, "allowInsecure", "1");
+                }
+                push_query_opt(&mut params, "path", &self.path);
+                push_query_opt(&mut params, "host", &self.host);
+                push_query_opt(&mut params, "serviceName", &self.service_name);
+                push_query_opt(&mut params, "mode", &self.mode);
+                push_query_opt(&mut params, "headerType", &self.header_type);
+                push_query_opt(&mut params, "extra", &self.extra);
+                format!(
+                    "trojan://{}@{}:{}?{}#{}",
+                    percent_encode_uri_component(&self.uuid),
+                    host,
+                    self.port,
+                    params.join("&"),
+                    frag
+                )
+            }
+            "hysteria" => {
+                let mut params: Vec<String> = Vec::new();
+                push_query_opt(&mut params, "sni", &self.sni);
+                push_query_opt(&mut params, "alpn", &self.alpn);
+                if self.allow_insecure {
+                    push_query_param(&mut params, "insecure", "1");
+                }
+                push_query_opt(&mut params, "obfs", &self.obfs);
+                push_query_opt(&mut params, "obfs-password", &self.obfs_password);
+                let query = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", params.join("&"))
+                };
+                format!(
+                    "hy2://{}@{}:{}{}#{}",
+                    percent_encode_uri_component(&self.uuid),
+                    host,
+                    self.port,
+                    query,
+                    frag
+                )
+            }
+            "wireguard" => {
+                let mut params: Vec<String> = Vec::new();
+                push_query_opt(&mut params, "publickey", &self.pbk);
+                push_query_opt(&mut params, "presharedkey", &self.sid);
+                push_query_opt(&mut params, "address", &self.wg_address);
+                push_query_opt(&mut params, "reserved", &self.wg_reserved);
+                if self.wg_mtu >= 1280 {
+                    push_query_param(&mut params, "mtu", &self.wg_mtu.to_string());
+                }
+                let query = if params.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", params.join("&"))
+                };
+                format!(
+                    "wireguard://{}@{}:{}{}#{}",
+                    percent_encode_uri_component(&self.uuid),
+                    host,
+                    self.port,
+                    query,
+                    frag
+                )
+            }
             "socks" => {
-                if self.proxy_user.is_empty() {
+                if self.proxy_user.is_empty() && self.uuid.is_empty() {
                     format!("socks5://{}:{}#{}", host, self.port, frag)
                 } else {
                     format!(
                         "socks5://{}:{}@{}:{}#{}",
-                        self.proxy_user, self.uuid, host, self.port, frag
+                        percent_encode_uri_component(&self.proxy_user),
+                        percent_encode_uri_component(&self.uuid),
+                        host,
+                        self.port,
+                        frag
                     )
                 }
             }
             "http" => {
-                if self.proxy_user.is_empty() {
-                    format!("http://{}:{}#{}", host, self.port, frag)
+                let scheme = if self.security == "tls" { "https" } else { "http" };
+                if self.proxy_user.is_empty() && self.uuid.is_empty() {
+                    format!("{}://{}:{}#{}", scheme, host, self.port, frag)
                 } else {
                     format!(
-                        "http://{}:{}@{}:{}#{}",
-                        self.proxy_user, self.uuid, host, self.port, frag
+                        "{}://{}:{}@{}:{}#{}",
+                        scheme,
+                        percent_encode_uri_component(&self.proxy_user),
+                        percent_encode_uri_component(&self.uuid),
+                        host,
+                        self.port,
+                        frag
                     )
                 }
             }
-            _ => format!(
-                "vless://{}@{}:{}?encryption={}&security={}&type={}&sni={}#{}",
-                self.uuid, host, self.port, self.encryption, self.security, self.network, self.sni, frag
-            ),
+            _ => {
+                let mut params: Vec<String> = Vec::new();
+                push_query_param(
+                    &mut params,
+                    "encryption",
+                    if self.encryption.is_empty() { "none" } else { &self.encryption },
+                );
+                push_query_opt(&mut params, "flow", &self.flow);
+                push_query_param(
+                    &mut params,
+                    "security",
+                    if self.security.is_empty() { "none" } else { &self.security },
+                );
+                push_query_param(
+                    &mut params,
+                    "type",
+                    if self.network.is_empty() { "tcp" } else { &self.network },
+                );
+                push_query_opt(&mut params, "sni", &self.sni);
+                push_query_opt(&mut params, "fp", &self.fp);
+                push_query_opt(&mut params, "pbk", &self.pbk);
+                push_query_opt(&mut params, "sid", &self.sid);
+                push_query_opt(&mut params, "spx", &self.spx);
+                push_query_opt(&mut params, "alpn", &self.alpn);
+                if self.allow_insecure {
+                    push_query_param(&mut params, "allowInsecure", "1");
+                }
+                push_query_opt(&mut params, "path", &self.path);
+                push_query_opt(&mut params, "host", &self.host);
+                push_query_opt(&mut params, "serviceName", &self.service_name);
+                push_query_opt(&mut params, "mode", &self.mode);
+                push_query_opt(&mut params, "headerType", &self.header_type);
+                push_query_opt(&mut params, "extra", &self.extra);
+                format!(
+                    "vless://{}@{}:{}?{}#{}",
+                    percent_encode_uri_component(&self.uuid),
+                    host,
+                    self.port,
+                    params.join("&"),
+                    frag
+                )
+            }
         }
     }
 
-    pub fn identity_key(&self) -> (String, String, String, u16, String, String, String, String) {
-        (
-            self.protocol.clone(),
-            self.uuid.clone(),
-            self.address.clone(),
-            self.port,
-            self.network.clone(),
-            self.sni.clone(),
-            self.path.clone(),
-            self.service_name.clone(),
-        )
+    pub fn identity_key(&self) -> NodeIdentityKey {
+        NodeIdentityKey {
+            protocol: self.protocol.clone(),
+            uuid: self.uuid.clone(),
+            address: self.address.clone(),
+            port: self.port,
+            network: self.network.clone(),
+            security: self.security.clone(),
+            sni: self.sni.clone(),
+            pbk: self.pbk.clone(),
+            sid: self.sid.clone(),
+            host: self.host.clone(),
+            path: self.path.clone(),
+            service_name: self.service_name.clone(),
+            mode: self.mode.clone(),
+            flow: self.flow.clone(),
+            ss_method: self.ss_method.clone(),
+            proxy_user: self.proxy_user.clone(),
+        }
     }
 
     #[cfg(windows)]
@@ -514,8 +663,17 @@ impl VlessNode {
     }
 }
 
-#[cfg(windows)]
-fn percent_encode_fragment(s: &str) -> String {
+fn push_query_param(params: &mut Vec<String>, key: &str, val: &str) {
+    params.push(format!("{}={}", key, percent_encode_uri_component(val)));
+}
+
+fn push_query_opt(params: &mut Vec<String>, key: &str, val: &str) {
+    if !val.is_empty() {
+        push_query_param(params, key, val);
+    }
+}
+
+fn percent_encode_uri_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -703,12 +861,50 @@ pub fn app_base_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+#[cfg(windows)]
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".avel_wprobe_{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+// Writable user-data directory: stays portable beside avel.exe when writable,
+// and falls back to %LOCALAPPDATA%\avel-xray when installed in a protected folder
+// such as C:\Program Files\avel-xray.
+pub fn data_dir() -> PathBuf {
+    let base = app_base_dir();
+    #[cfg(windows)]
+    {
+        if is_dir_writable(&base) {
+            return base;
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let t = local_app.trim();
+            if !t.is_empty() {
+                let d = PathBuf::from(t).join("avel-xray");
+                let _ = std::fs::create_dir_all(&d);
+                return d;
+            }
+        }
+    }
+    base
+}
+
 pub fn state_path() -> PathBuf {
-    app_base_dir().join("state.json")
+    data_dir().join("state.json")
 }
 
 pub fn custom_routing_path() -> PathBuf {
-    app_base_dir().join("routing_custom.txt")
+    data_dir().join("routing_custom.txt")
 }
 
 pub fn core_dir() -> PathBuf {
@@ -748,7 +944,48 @@ pub fn core_binary_path() -> Result<PathBuf, String> {
 }
 
 pub fn runtime_config_path() -> PathBuf {
-    core_dir().join("runtime_config.json")
+    let base = app_base_dir();
+    let ddir = data_dir();
+    if ddir == base {
+        core_dir().join("runtime_config.json")
+    } else {
+        ddir.join("runtime_config.json")
+    }
+}
+
+pub fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(path);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(content.as_bytes())?;
+        f.flush()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+    }
+}
+
+pub fn cleanup_stale_runtime_config() {
+    let p = runtime_config_path();
+    if p.exists() {
+        let _ = std::fs::remove_file(&p);
+    }
+    let legacy_core_cfg = core_dir().join("runtime_config.json");
+    if legacy_core_cfg != p && legacy_core_cfg.exists() {
+        let _ = std::fs::remove_file(&legacy_core_cfg);
+    }
 }
 
 impl AppState {
@@ -838,10 +1075,10 @@ impl AppState {
         let p = state_path();
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, &json).map_err(|e| e.to_string())?;
+        write_private_file(&tmp, &json).map_err(|e| e.to_string())?;
         if std::fs::rename(&tmp, &p).is_err() {
             let _ = std::fs::remove_file(&tmp);
-            std::fs::write(&p, &json).map_err(|e| e.to_string())?;
+            write_private_file(&p, &json).map_err(|e| e.to_string())?;
         }
         Ok(())
     }

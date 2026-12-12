@@ -1,18 +1,20 @@
 use crate::http_unix::{fetch_subscription_opts, update_geo_databases, SubscriptionResponse};
 use crate::model::{
-    core_dir, default_user_agent, ensure_default_custom_routing, short_sub_host, AppState,
-    DomainStrategy, MemoryProfile, ProxyMode, RoutingPreset, RoutingRule, RuleDefaultAction,
-    RuleMatchKind, SubscriptionProfile, VlessNode, XrayLogLevel,
+    cleanup_stale_runtime_config, core_dir, default_user_agent, ensure_default_custom_routing,
+    short_sub_host, AppState, DomainStrategy, MemoryProfile, NodeIdentityKey, ProxyMode,
+    RoutingPreset, RoutingRule, RuleDefaultAction, RuleMatchKind, SubscriptionProfile, VlessNode,
+    XrayLogLevel,
 };
 use crate::ping_unix::{
     extract_ping_targets, ping_all_async, query_tun_octets, real_ping_all_async,
 };
 use crate::vless::{is_proxy_link_text, parse_subscription_body};
 use crate::xray_config::{
-    build_xray_config_for, validate_remote_dns, OutboundOpts, TargetPlatform,
+    build_xray_config_for, config_uses_geo, validate_remote_dns, LinuxTunOpts, OutboundOpts,
+    TargetPlatform,
 };
 use crate::xray_proc_unix::{
-    has_active_systemd_resolved, is_root, XrayRunner, XrayStartOpts,
+    has_active_systemd_resolved, has_ipv6_enabled, is_root, XrayRunner, XrayStartOpts,
 };
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -39,6 +41,7 @@ extern "C" fn handle_cli_signal(_sig: libc::c_int) {
 }
 
 pub fn run_entry() {
+    cleanup_stale_runtime_config();
     ensure_default_custom_routing();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "tui" {
@@ -398,7 +401,16 @@ fn cli_connect(args: &[String]) {
 
     let node = st.nodes[st.selected_index].clone();
     let linux_auto_dns = st.mode == ProxyMode::Tun && has_active_systemd_resolved();
-    let cfg = match build_xray_config_for(&st, &node, TargetPlatform::Linux, linux_auto_dns) {
+    let linux_ipv6 = st.mode == ProxyMode::Tun && has_ipv6_enabled();
+    let cfg = match build_xray_config_for(
+        &st,
+        &node,
+        TargetPlatform::Linux,
+        LinuxTunOpts {
+            auto_dns: linux_auto_dns,
+            enable_ipv6: linux_ipv6,
+        },
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Config error: {}", e);
@@ -423,6 +435,7 @@ fn cli_connect(args: &[String]) {
             expect_startup_log: st.log_level.emits_startup_line(),
             ready_port: st.socks_port,
             is_tun: st.mode == ProxyMode::Tun,
+            uses_geo: config_uses_geo(&st),
         },
         log_tx,
         move |_| {
@@ -514,7 +527,7 @@ struct TuiApp {
     state: AppState,
     runner: XrayRunner,
     connected: bool,
-    connected_node_key: Option<(String, String, String, u16, String, String, String, String)>,
+    connected_node_key: Option<NodeIdentityKey>,
     active_tab: usize,
     active_sub_id: Option<String>,
     sub_fetching: bool,
@@ -661,11 +674,15 @@ impl TuiApp {
         }
 
         let linux_auto_dns = self.state.mode == ProxyMode::Tun && has_active_systemd_resolved();
+        let linux_ipv6 = self.state.mode == ProxyMode::Tun && has_ipv6_enabled();
         let cfg = match build_xray_config_for(
             &self.state,
             &node,
             TargetPlatform::Linux,
-            linux_auto_dns,
+            LinuxTunOpts {
+                auto_dns: linux_auto_dns,
+                enable_ipv6: linux_ipv6,
+            },
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -690,6 +707,7 @@ impl TuiApp {
                 expect_startup_log: self.state.log_level.emits_startup_line(),
                 ready_port: self.state.socks_port,
                 is_tun: self.state.mode == ProxyMode::Tun,
+                uses_geo: config_uses_geo(&self.state),
             },
             raw_tx,
             move |pid| {
@@ -2040,7 +2058,7 @@ fn merge_sub_nodes(
     mut nodes: Vec<VlessNode>,
     resp: &SubscriptionResponse,
 ) {
-    let old_pings: HashMap<(String, String, String, u16, String, String, String, String), u32> =
+    let old_pings: HashMap<NodeIdentityKey, u32> =
         state
             .nodes
             .iter()

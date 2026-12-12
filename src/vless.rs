@@ -519,8 +519,8 @@ pub fn parse_vmess_uri(uri: &str) -> Result<VlessNode, String> {
         .parse()
         .map_err(|_| "Invalid port in vmess URI".to_string())?;
     let uuid = get_s("id");
-    if address.is_empty() || uuid.is_empty() {
-        return Err("Missing address or id in vmess URI".to_string());
+    if address.is_empty() || uuid.is_empty() || port == 0 {
+        return Err("Missing address/id or invalid port in vmess URI".to_string());
     }
     let mut name = get_s("ps");
     if name.is_empty() {
@@ -542,6 +542,9 @@ pub fn parse_vmess_uri(uri: &str) -> Result<VlessNode, String> {
     n.path = get_s("path");
     n.service_name = if n.network == "grpc" { get_s("path") } else { String::new() };
     n.header_type = get_s("type");
+    if n.network == "grpc" && n.header_type.eq_ignore_ascii_case("multi") {
+        n.mode = "multi".to_string();
+    }
     n.alpn = get_s("alpn");
     n.fp = get_s("fp");
     Ok(n)
@@ -566,6 +569,9 @@ pub fn parse_hysteria2_uri(uri: &str) -> Result<VlessNode, String> {
         .rsplit_once('@')
         .ok_or_else(|| "Missing '@' in hysteria2 URI".to_string())?;
     let auth = percent_decode_strict(auth_raw).trim().to_string();
+    if auth.is_empty() {
+        return Err("Empty auth password in hysteria2 URI".to_string());
+    }
     let (address, port) = split_host_port(hostport_raw)?;
 
     let mut params: HashMap<String, String> = HashMap::new();
@@ -766,9 +772,16 @@ fn split_host_port(hostport_raw: &str) -> Result<(String, u16), String> {
         (h.to_string(), p)
     };
 
+    let address = address.trim().to_string();
+    if address.is_empty() {
+        return Err("Empty host in URI".to_string());
+    }
     let port: u16 = port_str
         .parse()
         .map_err(|_| format!("Invalid port: {}", port_str))?;
+    if port == 0 {
+        return Err("Port must be between 1 and 65535".to_string());
+    }
     Ok((address, port))
 }
 
@@ -897,5 +910,48 @@ ss://YWVzLTI1Ni1nY206bXlwYXNz@ss.example.com:8388#SSNode\n";
         assert_eq!(nodes[4].protocol, "http");
         assert_eq!(nodes[4].proxy_user, "u1");
         assert_eq!(nodes[4].uuid, "p1");
+    }
+
+    #[test]
+    fn rejects_invalid_hosts_zero_ports_and_empty_hy2_auth() {
+        assert!(parse_vless_uri("vless://11111111-1111-1111-1111-111111111111@:443#NoHost").is_err());
+        assert!(parse_vless_uri("vless://11111111-1111-1111-1111-111111111111@ex.com:0#ZeroPort").is_err());
+        assert!(parse_hysteria2_uri("hy2://@hy.example.com:443?sni=hy.example.com#EmptyAuth").is_err());
+        let bad_vmess = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(
+                br#"{"v":"2","ps":"Zero","add":"vm.example.com","port":"0","id":"11111111-1111-1111-1111-111111111111"}"#
+            )
+        );
+        assert!(parse_vmess_uri(&bad_vmess).is_err());
+    }
+
+    #[test]
+    fn to_share_uri_preserves_all_protocol_parameters_after_raw_clear() {
+        let uris = [
+            "vless://11111111-1111-1111-1111-111111111111@de1.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&sid=12ab&spx=%2F&type=tcp#Reality",
+            "vless://22222222-2222-2222-2222-222222222222@nl.example.com:8443?security=tls&sni=nl.example.com&fp=firefox&alpn=h2%2Chttp%2F1.1&type=xhttp&path=%2Fapi%2Fv1&host=app.example.com&mode=packet-up&extra=%7B%22noSSEHeader%22%3Atrue%7D#XHTTP",
+            "trojan://secretpass@tr.example.com:443?security=reality&type=grpc&sni=tr.example.com&fp=chrome&pbk=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&sid=ab&serviceName=svc&mode=multi#TrojanGrpc",
+            "hy2://myauth@hy.example.com:8443?sni=hy.example.com&alpn=h3&insecure=1&obfs=salamander&obfs-password=sal%2Bpass#Hy2",
+            "wireguard://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D@wg.example.com:51820?publickey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB%3D&presharedkey=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC%3D&address=172.16.0.2%2F32&reserved=1,2,3&mtu=1280#WG",
+            "https://u1:p1@proxy.example.com:8443#HttpsProxy",
+        ];
+        for uri in uris {
+            let mut orig = parse_subscription_body(uri).unwrap().pop().unwrap();
+            orig.raw_uri.clear();
+            let rebuilt = orig.to_share_uri();
+            let reparsed = parse_subscription_body(&rebuilt).unwrap().pop().unwrap();
+            assert_eq!(reparsed.identity_key(), orig.identity_key(), "identity mismatch for {}", uri);
+            assert_eq!(reparsed.spx, orig.spx);
+            assert_eq!(reparsed.alpn, orig.alpn);
+            assert_eq!(reparsed.fp, orig.fp);
+            assert_eq!(reparsed.extra, orig.extra);
+            assert_eq!(reparsed.obfs, orig.obfs);
+            assert_eq!(reparsed.obfs_password, orig.obfs_password);
+            assert_eq!(reparsed.wg_address, orig.wg_address);
+            assert_eq!(reparsed.wg_reserved, orig.wg_reserved);
+            assert_eq!(reparsed.wg_mtu, orig.wg_mtu);
+            assert_eq!(reparsed.allow_insecure, orig.allow_insecure);
+        }
     }
 }

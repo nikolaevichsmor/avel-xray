@@ -27,16 +27,70 @@ impl TargetPlatform {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LinuxTunOpts {
+    pub auto_dns: bool,
+    pub enable_ipv6: bool,
+}
+
 #[allow(dead_code)]
 pub fn build_xray_config(state: &AppState, node: &VlessNode) -> Result<String, String> {
-    build_xray_config_for(state, node, TargetPlatform::current(), false)
+    build_xray_config_for(
+        state,
+        node,
+        TargetPlatform::current(),
+        LinuxTunOpts::default(),
+    )
+}
+
+pub fn config_uses_geo(state: &AppState) -> bool {
+    match state.routing {
+        RoutingPreset::Global => false,
+        RoutingPreset::DirectLanAndRu => true,
+        RoutingPreset::Custom => {
+            if state.custom_rules.is_empty() {
+                if let Ok(text) = std::fs::read_to_string(custom_routing_path()) {
+                    return text.contains("geoip:") || text.contains("geosite:");
+                }
+                return false;
+            }
+            state.custom_rules.iter().any(|r| {
+                r.enabled && (r.value.contains("geoip:") || r.value.contains("geosite:"))
+            })
+        }
+    }
+}
+
+fn collect_custom_ru_direct_domains(state: &AppState) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in state
+        .custom_rules
+        .iter()
+        .filter(|r| r.enabled && r.kind == RuleMatchKind::Domain && r.target == "direct")
+    {
+        for raw in r.value.split(|c| c == ',' || c == ';') {
+            let norm = normalize_rule_item(RuleMatchKind::Domain, raw.trim());
+            let lower = norm.to_ascii_lowercase();
+            let is_ru = lower == "geosite:category-ru"
+                || lower == "regexp:\\.ru$"
+                || lower == "regexp:\\.su$"
+                || lower == "regexp:\\.xn--p1ai$"
+                || lower.ends_with(".ru")
+                || lower.ends_with(".su")
+                || lower.ends_with(".xn--p1ai");
+            if is_ru && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
 }
 
 pub fn build_xray_config_for(
     state: &AppState,
     node: &VlessNode,
     platform: TargetPlatform,
-    linux_auto_dns: bool,
+    linux_tun: LinuxTunOpts,
 ) -> Result<String, String> {
     // Resolve any additional servers referenced by enabled custom routing rules (multi-outbound)
     let mut extra_node_tags: HashMap<usize, String> = HashMap::new();
@@ -77,20 +131,22 @@ pub fn build_xray_config_for(
         }
     }
 
-    // DNS: local bootstrap via 8.8.4.4 for server domains, scoped RU DNS in direct/whitelist
-    // modes, and configured remote DNS through the proxy for everything else.
+    // DNS: local bootstrap via 8.8.4.4 (with 1.1.1.1 fallback) for server domains,
+    // scoped RU DNS in direct/whitelist/RU-direct modes, and configured remote DNS through proxy.
     let mut dns_servers: Vec<Value> = Vec::new();
     if !bootstrap_domains.is_empty() {
-        dns_servers.push(json!({
-            "address": "https+local://8.8.4.4/dns-query",
-            "domains": bootstrap_domains,
-            "skipFallback": true
-        }));
-        dns_servers.push(json!({
-            "address": "tcp+local://8.8.4.4:53",
-            "domains": bootstrap_domains,
-            "skipFallback": true
-        }));
+        for addr in [
+            "https+local://8.8.4.4/dns-query",
+            "tcp+local://8.8.4.4:53",
+            "https+local://1.1.1.1/dns-query",
+            "tcp+local://1.1.1.1:53",
+        ] {
+            dns_servers.push(json!({
+                "address": addr,
+                "domains": bootstrap_domains,
+                "skipFallback": true
+            }));
+        }
     }
     if state.routing == RoutingPreset::DirectLanAndRu {
         let ru_domains = json!([
@@ -124,6 +180,20 @@ pub fn build_xray_config_for(
             "domains": ru_tlds,
             "skipFallback": true
         }));
+    } else if state.routing == RoutingPreset::Custom {
+        let ru_custom = collect_custom_ru_direct_domains(state);
+        if !ru_custom.is_empty() {
+            dns_servers.push(json!({
+                "address": "https+local://77.88.8.8/dns-query",
+                "domains": ru_custom,
+                "skipFallback": true
+            }));
+            dns_servers.push(json!({
+                "address": "tcp+local://77.88.8.8:53",
+                "domains": ru_custom,
+                "skipFallback": true
+            }));
+        }
     }
     let remote_dns = {
         let t = state.remote_dns.trim();
@@ -197,16 +267,24 @@ pub fn build_xray_config_for(
                 })
             }
             TargetPlatform::Linux => {
+                let (gateways, routes) = if linux_tun.enable_ipv6 {
+                    (
+                        json!(["172.21.0.1/30", "fd21::1/126"]),
+                        json!(["0.0.0.0/0", "::/1", "8000::/1"]),
+                    )
+                } else {
+                    (json!(["172.21.0.1/30"]), json!(["0.0.0.0/0"]))
+                };
                 let mut s = json!({
                     "name": "avel0",
                     "mtu": tun_mtu,
-                    "gateway": ["172.21.0.1/30"],
+                    "gateway": gateways,
                     "dns": ["172.21.0.2"],
                     "userLevel": 0,
-                    "autoSystemRoutingTable": ["0.0.0.0/0"],
+                    "autoSystemRoutingTable": routes,
                     "autoOutboundsInterface": "auto"
                 });
-                if linux_auto_dns {
+                if linux_tun.auto_dns {
                     s["autoSystemDnsToGateway"] = json!(true);
                 }
                 s
@@ -271,15 +349,30 @@ pub fn build_xray_config_for(
             "port": 53,
             "outboundTag": "dns-out"
         }));
-        if state.block_quic {
-            rules.push(json!({
-                "type": "field",
-                "inboundTag": ["tun-in"],
-                "network": "udp",
-                "port": 443,
-                "outboundTag": "block"
-            }));
-        }
+    }
+    if state.block_quic {
+        let quic_inbounds = if state.mode == ProxyMode::Tun {
+            json!(["tun-in", "socks-in"])
+        } else {
+            json!(["socks-in"])
+        };
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": quic_inbounds,
+            "network": "udp",
+            "port": 443,
+            "outboundTag": "block"
+        }));
+    }
+
+    // Prevent LAN proxy clients from reaching host loopback services when Allow LAN is enabled.
+    if state.allow_lan {
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": ["socks-in", "http-in"],
+            "ip": ["127.0.0.0/8", "::1/128"],
+            "outboundTag": "block"
+        }));
     }
 
     // Loop protection for server IPs and private/LAN CIDRs.
@@ -1320,13 +1413,38 @@ mod tests {
         assert!(cfg_global.contains("allexceptlan"));
         run_xray_test(&core, "global_killswitch", &cfg_global);
 
-        let cfg_linux = build_xray_config_for(&st_global, &node, TargetPlatform::Linux, true).unwrap();
+        let cfg_linux = build_xray_config_for(
+            &st_global,
+            &node,
+            TargetPlatform::Linux,
+            LinuxTunOpts {
+                auto_dns: true,
+                enable_ipv6: true,
+            },
+        )
+        .unwrap();
         assert!(!cfg_linux.contains("autoSystemWfpBlockLeak"));
         assert!(!cfg_linux.contains("\"desc\""));
         assert!(cfg_linux.contains("\"autoSystemDnsToGateway\": true"));
         assert!(cfg_linux.contains("\"autoOutboundsInterface\": \"auto\""));
+        assert!(cfg_linux.contains("\"fd21::1/126\""));
+        assert!(cfg_linux.contains("\"::/1\""));
+        assert!(cfg_linux.contains("\"8000::/1\""));
         #[cfg(not(windows))]
         run_xray_test(&core, "linux_tun_auto_dns", &cfg_linux);
+
+        let cfg_linux_v4 = build_xray_config_for(
+            &st_global,
+            &node,
+            TargetPlatform::Linux,
+            LinuxTunOpts {
+                auto_dns: false,
+                enable_ipv6: false,
+            },
+        )
+        .unwrap();
+        assert!(!cfg_linux_v4.contains("fd21::1/126"));
+        assert!(!cfg_linux_v4.contains("\"::/1\""));
 
         // DirectLanAndRu includes scoped RU GeoDNS and geoip/geosite RU rules
         for mode in [ProxyMode::SystemProxy, ProxyMode::Tun] {
@@ -1576,5 +1694,37 @@ mod tests {
         .unwrap();
         assert_eq!(valid_entries.len(), 3);
         run_ok("batch_real_ping", &batch_cfg);
+    }
+
+    #[test]
+    fn custom_ru_geodns_allow_lan_ssrf_block_and_quic_socks_validate() {
+        let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("core");
+        let node = parse_vless_uri(
+            "vless://11111111-1111-1111-1111-111111111111@edge.example.com:443?security=tls&sni=edge.example.com&type=tcp#Edge",
+        )
+        .unwrap();
+
+        let mut st = AppState::default();
+        st.mode = ProxyMode::Tun;
+        st.routing = RoutingPreset::Custom;
+        st.custom_default_action = RuleDefaultAction::Proxy;
+        st.allow_lan = true;
+        st.block_quic = true;
+        st.custom_rules = vec![crate::model::RoutingRule {
+            enabled: true,
+            kind: RuleMatchKind::Domain,
+            value: "geosite:category-ru, regexp:\\.ru$, regexp:\\.su$, regexp:\\.xn--p1ai$".to_string(),
+            target: "direct".to_string(),
+        }];
+
+        assert!(config_uses_geo(&st));
+        let cfg = build_xray_config(&st, &node).unwrap();
+        assert!(cfg.contains("https+local://8.8.4.4/dns-query"));
+        assert!(cfg.contains("https+local://1.1.1.1/dns-query"));
+        assert!(cfg.contains("https+local://77.88.8.8/dns-query"));
+        assert!(cfg.contains("\"socks-in\""));
+        assert!(cfg.contains("\"127.0.0.0/8\""));
+        assert!(cfg.contains("\"outboundTag\": \"block\""));
+        run_xray_test(&core, "custom_ru_geodns_and_allow_lan", &cfg);
     }
 }
