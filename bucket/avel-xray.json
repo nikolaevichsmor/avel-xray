@@ -1,12 +1,12 @@
 {
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "Native Rust Win32 VPN client for Xray-core (VLESS Reality/XHTTP, Hysteria2, WireGuard, TUN & split routing)",
     "homepage": "https://github.com/nikolaevichsmor/avel-xray",
     "license": "GPL-3.0-only",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/nikolaevichsmor/avel-xray/releases/download/v1.0.0/avel-xray-v1.0.0-windows-x64.zip",
-            "hash": "7dc55459052a087b4d9c050cc0b23463abe8e2e54be8faae04fb809cc7c8053a"
+            "url": "https://github.com/nikolaevichsmor/avel-xray/releases/download/v1.0.1/avel-xray-v1.0.1-windows-x64.zip",
+            "hash": "962a463e859f7991a1828d3e3bd2087f2c52f0913bd0f9c14855d0d4f45f1ae0"
         }
     },
     "extract_dir": "avel-xray",
