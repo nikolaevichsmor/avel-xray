@@ -31,8 +31,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, DrawFocusRect, DrawTextW, FillRect, GetSysColor, GetSysColorBrush,
@@ -268,6 +268,7 @@ struct PaintHandles {
 
 struct AppWindow {
     paint: PaintHandles,
+    wm_taskbar_created: u32,
     ctx: RefCell<AppContext>,
     pending_ui_drain: Cell<bool>,
     pending_destroy: Cell<bool>,
@@ -396,13 +397,20 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
         // Single instance guard (brief retry if relaunching elevated right as old process closes)
         let mutex_name = to_wide(MUTEX_NAME);
         let mut h_mutex = CreateMutexW(null(), 1, mutex_name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let mut mutex_err = GetLastError();
+        let is_existing_instance = |h: HANDLE, err: u32| {
+            err == ERROR_ALREADY_EXISTS || (h.is_null() && err == ERROR_ACCESS_DENIED)
+        };
+        if is_existing_instance(h_mutex, mutex_err) {
             if autoconnect {
-                CloseHandle(h_mutex);
+                if !h_mutex.is_null() {
+                    CloseHandle(h_mutex);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(350));
                 h_mutex = CreateMutexW(null(), 1, mutex_name.as_ptr());
+                mutex_err = GetLastError();
             }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            if is_existing_instance(h_mutex, mutex_err) {
                 let cls = to_wide(WINDOW_CLASS);
                 let existing = FindWindowW(cls.as_ptr(), null());
                 if !existing.is_null() {
@@ -513,6 +521,9 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
         let is_admin = is_elevated();
         let taskbar_msg_w = to_wide("TaskbarCreated");
         let wm_taskbar_created = RegisterWindowMessageW(taskbar_msg_w.as_ptr());
+        if wm_taskbar_created != 0 {
+            ChangeWindowMessageFilterEx(hwnd, wm_taskbar_created, MSGFLT_ALLOW, null_mut());
+        }
 
         // Fall back to System Proxy when launched non-elevated with TUN saved
         if !is_admin && state.mode == ProxyMode::Tun && !autoconnect {
@@ -647,6 +658,7 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
         };
         let app_win = Box::new(AppWindow {
             paint,
+            wm_taskbar_created,
             ctx: RefCell::new(ctx),
             pending_ui_drain: Cell::new(false),
             pending_destroy: Cell::new(false),
@@ -675,7 +687,14 @@ pub fn run_app(start_minimized: bool, autoconnect: bool) {
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let win_box = Box::from_raw(win_ptr);
-        win_box.ctx.borrow().cleanup_resources();
+        {
+            let mut ctx = win_box.ctx.borrow_mut();
+            if ctx.connected {
+                ctx.disconnect();
+            }
+            ctx.remove_tray_icon();
+            ctx.cleanup_resources();
+        }
     }
 }
 
@@ -1797,7 +1816,39 @@ impl AppContext {
         }
     }
 
+    unsafe fn ensure_tray_icon(&mut self) {
+        if self.exiting {
+            return;
+        }
+        if !self.tray_added {
+            self.add_tray_icon();
+            return;
+        }
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_TIP;
+        let tip = if self.last_tray_tip.is_empty() {
+            "avel-xray"
+        } else {
+            &self.last_tray_tip
+        };
+        write_tip(&mut nid.szTip, tip);
+        if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+            self.tray_added = false;
+            self.last_tray_tip.clear();
+            self.add_tray_icon();
+        }
+    }
+
     unsafe fn modify_tray_tip(&mut self, tip: &str) {
+        if self.exiting {
+            return;
+        }
+        if !self.tray_added {
+            self.add_tray_icon();
+        }
         if !self.tray_added || self.last_tray_tip == tip {
             return;
         }
@@ -1807,8 +1858,19 @@ impl AppContext {
         nid.uID = 1;
         nid.uFlags = NIF_TIP;
         write_tip(&mut nid.szTip, tip);
-        Shell_NotifyIconW(NIM_MODIFY, &nid);
-        self.last_tray_tip = tip.to_string();
+        if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+            self.last_tray_tip = tip.to_string();
+        } else {
+            self.tray_added = false;
+            self.last_tray_tip.clear();
+            self.add_tray_icon();
+            if self.tray_added {
+                write_tip(&mut nid.szTip, tip);
+                if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+                    self.last_tray_tip = tip.to_string();
+                }
+            }
+        }
     }
 
     unsafe fn remove_tray_icon(&mut self) {
@@ -2219,17 +2281,17 @@ impl AppContext {
         }
     }
 
+    fn is_kill_switch_active(&self) -> bool {
+        self.wfp_kill_switch.is_engaged()
+            || (self.connected && self.state.mode == ProxyMode::Tun && self.state.kill_switch)
+    }
+
     unsafe fn start_tcp_ping_targets(&mut self, targets: Vec<(usize, String, u16)>, desc: &str) {
         if targets.is_empty() {
             return;
         }
         self.cancel_real_ping();
         self.cancel_tcp_ping();
-        if self.connected && self.state.mode == ProxyMode::Tun && self.state.kill_switch {
-            self.append_log(
-                "Note: Kill-Switch (allexceptlan) blocks direct Wi-Fi TCP ping; disconnect first.",
-            );
-        }
         let gen = self.ping_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.tcp_ping_cancel = Some(cancel.clone());
@@ -2262,6 +2324,26 @@ impl AppContext {
             self.append_log("TCP ping cancelled.");
             return;
         }
+        if self.is_kill_switch_active() {
+            if self.real_ping_cancel.is_some() {
+                self.cancel_real_ping();
+                self.append_log("Ping cancelled.");
+                return;
+            }
+            if self.state.nodes.is_empty() {
+                return;
+            }
+            self.append_log("Kill-Switch active: using core Real Ping (WFP-safe).");
+            let items: Vec<(usize, VlessNode)> = self
+                .state
+                .nodes
+                .iter()
+                .cloned()
+                .enumerate()
+                .collect();
+            self.start_real_ping_nodes(items, "all servers");
+            return;
+        }
         if self.state.nodes.is_empty() {
             return;
         }
@@ -2270,6 +2352,11 @@ impl AppContext {
     }
 
     unsafe fn on_ping_single(&mut self, idx: usize) {
+        if self.is_kill_switch_active() {
+            self.append_log("Kill-Switch active: using core Real Ping (WFP-safe).");
+            self.on_real_ping_single(idx);
+            return;
+        }
         let Some((name, addr, port)) = self
             .state
             .nodes
@@ -2287,18 +2374,14 @@ impl AppContext {
         }
         self.cancel_tcp_ping();
         self.cancel_real_ping();
-        if self.connected && self.state.mode == ProxyMode::Tun && self.state.kill_switch {
-            self.append_log(
-                "Note: Kill-Switch (allexceptlan) blocks direct Real Ping; disconnect first.",
-            );
-        }
         let gen = self.real_ping_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.real_ping_cancel = Some(cancel.clone());
         set_text(self.h_btn_real_ping, "Stop");
         self.append_log(&format!("Running Real Ping (HTTPS /generate_204) on {}...", desc));
 
-        let bind_physical = self.connected && self.state.mode == ProxyMode::Tun;
+        let bind_physical =
+            (self.connected && self.state.mode == ProxyMode::Tun) || find_adapter_luid("avel0").is_some();
         let opts = self.current_outbound_opts();
         let tx1 = self.ev_tx.clone();
         let tx2 = self.ev_tx.clone();
@@ -3676,6 +3759,23 @@ unsafe extern "system" fn wnd_proc(
                 win.pending_ui_drain.set(true);
                 return 0;
             }
+            if msg == WM_CLOSE {
+                // Never forward WM_CLOSE to DefWindowProcW while ctx is borrowed:
+                // DefWindowProcW calls DestroyWindow synchronously, skipping hide-to-tray
+                // and stranding GetMessageW with no window and a live core process.
+                PostMessageW(hwnd, WM_CLOSE, wparam, lparam);
+                return 0;
+            }
+            if msg == WM_DESTROY {
+                PostQuitMessage(0);
+                return 0;
+            }
+            if msg == WM_SHOW_EXISTING
+                || (win.wm_taskbar_created != 0 && msg == win.wm_taskbar_created)
+            {
+                PostMessageW(hwnd, msg, wparam, lparam);
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
 
@@ -3719,6 +3819,7 @@ unsafe extern "system" fn wnd_proc(
             WM_SHOW_EXISTING => {
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
+                ctx.ensure_tray_icon();
                 ctx.on_stats_tick();
                 ctx.update_status_and_tray();
                 ctx.prompt_pending_update_if_any();
@@ -3759,6 +3860,8 @@ unsafe extern "system" fn wnd_proc(
                         ctx.disconnect_inner(keep_ks);
                     }
                 } else if pbt == PBT_APMRESUMEAUTOMATIC {
+                    ctx.ensure_tray_icon();
+                    ctx.update_status_and_tray();
                     if ctx.state.reconnect_after_sleep && ctx.was_connected_before_sleep {
                         ctx.was_connected_before_sleep = false;
                         ctx.append_log("Resumed from sleep: reconnecting in 2.5s...");
@@ -3782,8 +3885,12 @@ unsafe extern "system" fn wnd_proc(
                     ctx.on_stats_tick();
                 } else if wparam == TIMER_SUB_INIT {
                     KillTimer(hwnd, TIMER_SUB_INIT);
+                    ctx.ensure_tray_icon();
+                    ctx.update_status_and_tray();
                     ctx.check_due_subscription_updates();
                 } else if wparam == TIMER_SUB_AUTO {
+                    ctx.ensure_tray_icon();
+                    ctx.update_status_and_tray();
                     ctx.check_due_subscription_updates();
                 } else if wparam == TIMER_UPDATE_CHECK {
                     KillTimer(hwnd, TIMER_UPDATE_CHECK);

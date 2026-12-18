@@ -606,7 +606,9 @@ pub fn build_batch_test_config(
             "tag": "dns-in",
             "servers": [
                 "https://8.8.4.4/dns-query",
-                "tcp://8.8.4.4:53"
+                "https://77.88.8.8/dns-query",
+                "tcp://8.8.4.4:53",
+                "tcp://77.88.8.8:53"
             ],
             "queryStrategy": "UseIPv4"
         },

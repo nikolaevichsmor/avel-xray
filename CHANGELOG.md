@@ -2,6 +2,14 @@
 
 All notable changes to `avel-xray` are documented in this file.
 
+## [1.0.1] - 2026-12-18
+
+### Fixed
+- **Tray icon persistence in Admin/TUN mode (Windows):** Allow `TaskbarCreated` through UIPI (`ChangeWindowMessageFilterEx`), recover dropped tray icons when `Shell_NotifyIconW(NIM_MODIFY)` fails, and re-verify the tray icon after sleep resume, window restore, and startup (closing the logon race before `explorer.exe` is ready).
+- **Re-entrant `WM_CLOSE` window destruction:** Never forward re-entrant `WM_CLOSE` to `DefWindowProcW` while `AppContext` is borrowed; re-post `WM_CLOSE`, `WM_SHOW_EXISTING`, and `TaskbarCreated` safely, and always exit the message loop cleanly on `WM_DESTROY` with fallback disconnect cleanup.
+- **Single-instance focus over elevated process:** Treat `CreateMutexW` `ERROR_ACCESS_DENIED` as an existing elevated instance so launching a non-elevated shortcut brings the running window to front instead of starting a duplicate.
+- **Server ping under WFP Kill-Switch:** Automatically run `TCP Ping` through temporary `avel-core.exe` (`Real Ping` bound to the physical interface) while Kill-Switch is active instead of timing out on WFP-blocked direct sockets; add `77.88.8.8` DNS fallbacks and raise the Real Ping receive timeout to 4000 ms.
+
 ## [1.0.0] - 2026-12-12
 
 ### Security
